@@ -1,0 +1,662 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { database } from "./db.js";
+import { api } from "./src/api.js";
+import { readFileSync } from "node:fs";
+test("验证、审核、导入、重试统计、基准隔离和重复保护", async () => {
+  let code;
+  const env = {
+    DB: database(),
+    ADMIN_TOKEN: "demo",
+    CODE_SECRET: "test",
+    USER_DAILY_SUBMIT_LIMIT: "3",
+    IP_DAILY_SUBMIT_LIMIT: "5",
+    mail: (c) => (code = c),
+  };
+  async function send(p, b, status = 200, key = "demo", extraHeaders = {}) {
+    const res = await api(
+      new Request(
+        "http://localhost/" + p,
+        b
+          ? {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                ...(key ? { authorization: "Bearer " + key } : {}),
+                ...extraHeaders,
+              },
+              body: JSON.stringify(b),
+            }
+          : { headers: extraHeaders },
+      ),
+      env,
+    );
+    const v = await res.json();
+    assert.equal(res.status, status, JSON.stringify(v));
+    return v;
+  }
+  const email = "demo@example.com",
+    url = "https://API.example.org:443/v1/",
+    name = "a";
+  await send("code", { email });
+  await send("apply", { email, code, url, name });
+  await send("apply", { email, code, url, name }, 400);
+  await send("code", { email });
+  await send(
+    "apply",
+    { email, code, url: "https://api.example.org/v1", name },
+    409,
+  );
+  await send("admin", {}, 401, "no");
+  await send("review", { id: 1, status: "approved" });
+  const stations = await send("stations");
+  assert.equal(stations.length, 1);
+  assert.deepEqual(stations[0], {
+    id: 1,
+    name: "a",
+    canonical_base_url: "https://api.example.org/v1",
+  });
+  const example = (t) => JSON.parse(readFileSync(`examples/${t}.json`));
+  await send("import", example("suite"));
+  await send("import", { ...example("official"), samples: ["wrong"] }, 400);
+  await send("import", example("official"));
+  await send("import", example("run"));
+  await send("import", example("run"), 409);
+  const lookedUp = await send("run?id=test-1");
+  assert.equal(lookedUp.task_id, "test-1");
+  assert.equal(lookedUp.grade, 50);
+  await send("run?id=missing-run", null, 404);
+  const { runs, official } = await send("data");
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].grade, 50);
+  assert.equal(runs[0].known_tokens, 1773);
+  assert.equal(runs[0].usage_count, 2);
+  assert.equal(runs[0].failure_rate, 1 / 3);
+  assert.equal(official[0].score, 90);
+
+  // Frontend self-test API: rejects secrets/prompts, stores strictly sanitized telemetry separately from official runs
+  const baseSelfTest = {
+    id: "st-1",
+    station_id: 1,
+    station_name: "a",
+    base_url: "https://api.example.org/v1",
+    protocol: "chat",
+    requested_model: "gpt-4o-mini",
+    reported_model: "gpt-4o-mini-2024-07-18",
+    suite_name: "quick-5",
+    started_at: 1767000000,
+    ended_at: 1767000010,
+    score: 80,
+    samples_total: 5,
+    samples_passed: 4,
+    requests: 5,
+    truncations: 1,
+    anomalies: 0,
+    failures: 0,
+    known_tokens: 640,
+    usage_count: 5,
+    avg_ttft_ms: 420,
+    avg_latency_ms: 1120,
+    avg_tps: 48.5,
+    attempts: [
+      {
+        sample: "math-arith",
+        outcome: "ok",
+        finish_reason: "stop",
+        score: 1,
+        latency_ms: 950,
+        ttft_ms: 380,
+        input: 25,
+        output: 4,
+        total: 29,
+        reported_model: "gpt-4o-mini-2024-07-18",
+      },
+    ],
+  };
+  // Unauthenticated self-test & quiz endpoints MUST be rejected with 401
+  await send("selftest", baseSelfTest, 401, "");
+  await send("quiz/start", { station_id: 1, model: "Model A", count: 10 }, 401, "");
+
+  // Register user1 via email verification code & login
+  await send("code", { email: "tester1@example.com" }, 200, "", { "cf-connecting-ip": "1.2.3.4" });
+  const reg1 = await send(
+    "auth/register",
+    { email: "tester1@example.com", username: "测试员一号", password: "password123", code },
+    200,
+    "",
+    { "cf-connecting-ip": "1.2.3.4" },
+  );
+  assert.ok(reg1.token);
+  assert.equal(reg1.user.daily_remaining, 3);
+  const u1Headers = { "x-user-token": reg1.token, "cf-connecting-ip": "1.2.3.4" };
+
+  // Login works with correct password and rejects wrong password
+  await send("auth/login", { email: "tester1@example.com", password: "wrong" }, 401, "");
+  const loggedIn = await send("auth/login", { email: "tester1@example.com", password: "password123" }, 200, "");
+  assert.ok(loggedIn.token);
+  const meRes = await send("auth/me", null, 200, "", u1Headers);
+  assert.equal(meRes.user.username, "测试员一号");
+
+  await send("selftest", { ...baseSelfTest, api_key: "sk-secret123456" }, 400, "", u1Headers);
+  await send(
+    "selftest",
+    { ...baseSelfTest, station_name: "sk-leakedkey123456" },
+    400,
+    "",
+    u1Headers,
+  );
+  await send(
+    "selftest",
+    { ...baseSelfTest, attempts: [{ ...baseSelfTest.attempts[0], prompt: "secret" }] },
+    400,
+    "",
+    u1Headers,
+  );
+  // Submission #1 for user1
+  const st1Res = await send("selftest", baseSelfTest, 200, "", u1Headers);
+  assert.equal(st1Res.quota.daily_used, 1);
+  assert.equal(st1Res.quota.daily_remaining, 2);
+  // Unapproved self-tests are NOT visible publicly until admin approves
+  assert.equal((await send("selftests?page=1&page_size=10")).items.length, 0);
+  const pendingAdmin = await send("admin/selftests", { page: 1, page_size: 10 });
+  assert.equal(pendingAdmin.items.length, 1);
+  assert.equal(pendingAdmin.pending_count, 1);
+  assert.equal(pendingAdmin.items[0].status, "pending");
+  assert.equal(pendingAdmin.items[0].submitter_name, "测试员一号");
+  await send("admin/selftests/review", { id: "st-1", action: "approve" });
+  const sts = await send("selftests?page=1&page_size=10");
+  assert.equal(sts.items.length, 1);
+  assert.equal(sts.total, 1);
+  assert.equal(sts.items[0].id, "st-1");
+  assert.equal(sts.items[0].score, 80);
+  assert.equal(sts.items[0].avg_ttft_ms, 420);
+  assert.equal(sts.items[0].attempts.length, 1);
+  // Approve-only does NOT pollute official runs leaderboard
+  assert.equal((await send("data")).runs.length, 1);
+
+  // Full blind quiz flow: random draw (no answers leaked) -> blind submit (response discarded, enters pending) -> admin approve_promote merges directly into main leaderboard
+  const bank = await send("quiz/bank");
+  assert.ok(bank.total >= 30);
+
+  // Start rejects API keys
+  await send(
+    "quiz/start",
+    { station_id: 1, model: "Model A", count: 10, api_key: "sk-leak123456" },
+    400,
+    "",
+    u1Headers,
+  );
+  const quiz = await send(
+    "quiz/start",
+    {
+      station_id: 1,
+      edition: "Standard 01",
+      model: "Model A",
+      datasets: ["gsm8k", "mmlu"],
+      count: 10,
+    },
+    200,
+    "",
+    u1Headers,
+  );
+  assert.equal(quiz.questions.length, 10);
+  // Blind check: answer & scorer MUST NOT be sent to browser
+  assert.equal(quiz.questions[0].answer, undefined);
+  assert.equal(quiz.questions[0].scorer, undefined);
+
+  // Fetch ground truth via session slot mapping directly from DB only in test
+  const sessRow = env.DB.prepare("SELECT sample_ids_json FROM quiz_sessions WHERE session_id=?")
+    .bind(quiz.session_id)
+    .first();
+  const slots = JSON.parse(sessRow.sample_ids_json);
+  // Stealth check: browser only saw opaque slot IDs q-01..q-10, never real private sample_ids or visibility
+  assert.match(quiz.questions[0].sample_id, /^q-\d+$/);
+  assert.equal(quiz.questions[0].visibility, undefined);
+  const answerSlot = (slot) => {
+    const gt =
+      slot.scorer && slot.answer != null
+        ? { answer: slot.answer, scorer: slot.scorer }
+        : env.DB.prepare("SELECT answer,scorer FROM question_bank WHERE sample_id=?")
+            .bind(slot.sample_id)
+            .first();
+    if (gt.scorer === "math_last_number") return `The answer is \\boxed{${gt.answer}}`;
+    if (gt.scorer === "mcq_letter") return `Answer: ${gt.answer}`;
+    if (gt.scorer === "ifeval_constraints") {
+      const c = JSON.parse(gt.answer);
+      if (c.json_keys) {
+        const o = {};
+        for (const k of c.json_keys) o[k] = (c.include || ["ok"]).join(" ");
+        return JSON.stringify(o);
+      }
+      return '{"ok":true}';
+    }
+    return String(gt.answer);
+  };
+  const rightResp = answerSlot(slots[0]);
+
+  // Reject partial cherry-picked submissions
+  await send(
+    "quiz/submit",
+    {
+      session_id: quiz.session_id,
+      submissions: [
+        {
+          sample_id: quiz.questions[0].sample_id,
+          response_text: rightResp,
+          finish_reason: "stop",
+          latency_ms: 800,
+          ttft_ms: 210,
+        },
+      ],
+    },
+    400,
+    "",
+    u1Headers,
+  );
+
+  // Submission #2 for user1: full 10-question blind quiz (5 correct stop + 1 truncated + 4 wrong -> score 50)
+  const fullSubs = slots.map((slot, idx) => {
+    if (idx < 5) {
+      return {
+        sample_id: slot.slot_id,
+        response_text: answerSlot(slot),
+        finish_reason: "stop",
+        latency_ms: 800,
+        ttft_ms: 210,
+        input: 40,
+        output: 20,
+        total: 60,
+        reported_model: "Model A-proxy",
+      };
+    }
+    if (idx === 5) {
+      return {
+        sample_id: slot.slot_id,
+        response_text: "truncated text...",
+        finish_reason: "length",
+        latency_ms: 1200,
+        ttft_ms: 300,
+        input: 50,
+        output: 512,
+        total: 562,
+        reported_model: "Model A-proxy",
+      };
+    }
+    return {
+      sample_id: slot.slot_id,
+      response_text: "definitely wrong answer -999999 ZZZ",
+      finish_reason: "stop",
+      latency_ms: 600,
+      ttft_ms: 180,
+      input: 40,
+      output: 20,
+      total: 60,
+      reported_model: "Model A-proxy",
+    };
+  });
+  const subRes = await send(
+    "quiz/submit",
+    {
+      session_id: quiz.session_id,
+      started_at: 1767001000,
+      ended_at: 1767001020,
+      submissions: fullSubs,
+    },
+    200,
+    "",
+    u1Headers,
+  );
+  assert.equal(subRes.status, "pending");
+  assert.equal(subRes.record.score, 50);
+  assert.equal(subRes.record.truncations, 1);
+  assert.equal(subRes.quota.daily_used, 2);
+  // Response text must be discarded from stored record
+  assert.equal(JSON.stringify(subRes.record).includes("truncated text"), false);
+
+  // Replay of same session_id is blocked with 409
+  await send(
+    "quiz/submit",
+    {
+      session_id: quiz.session_id,
+      submissions: fullSubs,
+    },
+    409,
+    "",
+    u1Headers,
+  );
+
+  // Before admin approval, NOT visible in public /selftests or main leaderboard /data
+  assert.equal((await send("selftests?page=1&page_size=10")).items.length, 1);
+  assert.equal((await send("data")).runs.length, 1);
+
+  // Admin approves AND promotes directly into main leaderboard!
+  const prom = await send("admin/selftests/review", {
+    id: subRes.id,
+    action: "approve_promote",
+  });
+  assert.equal(prom.promoted_task_id, subRes.id);
+
+  // Now visible in BOTH paginated /selftests AND paginated /runs AND /data (with exact score 50)
+  const stPage1 = await send("selftests?page=1&page_size=1");
+  assert.equal(stPage1.total, 2);
+  assert.equal(stPage1.total_pages, 2);
+  assert.equal(stPage1.items.length, 1);
+  const runsPage1 = await send("runs?edition=Standard+01&model=Model+A&page=1&page_size=1");
+  assert.equal(runsPage1.total, 2);
+  assert.equal(runsPage1.total_pages, 2);
+  assert.equal(runsPage1.items.length, 1);
+
+  const afterData = await send("data");
+  assert.equal(afterData.runs.length, 2);
+  const promotedRun = afterData.runs.find((r) => r.task_id === subRes.id);
+  assert.ok(promotedRun);
+  assert.equal(promotedRun.grade, 50);
+  assert.equal(promotedRun.truncations, 1);
+  assert.equal(promotedRun.known_tokens, 1102);
+
+  // Test SHA-256 deduplicated question_bank import (public & private) + anti-cheat divergence detection
+  const customItem = {
+    dataset: "gsm8k",
+    sample_id: "custom-dedupe-1",
+    prompt: "What is 77 + 23? Put answer in \\boxed{...}.",
+    scorer: "math_last_number",
+    answer: "100",
+  };
+  const imp1 = await send("import", {
+    type: "question_bank",
+    visibility: "private",
+    items: [customItem],
+  });
+  assert.equal(imp1.imported, 1);
+  assert.equal(imp1.skipped_duplicates, 0);
+  // Re-importing same content with a DIFFERENT sample_id must still be deduplicated by sha256!
+  const imp2 = await send("import", {
+    type: "question_bank",
+    visibility: "private",
+    items: [{ ...customItem, sample_id: "custom-dedupe-renamed" }],
+  });
+  assert.equal(imp2.imported, 0);
+  assert.equal(imp2.skipped_duplicates, 1);
+  // Tampered sha256 must be rejected
+  await send(
+    "import",
+    {
+      type: "question_bank",
+      items: [{ ...customItem, sample_id: "bad-hash", sha256: "0".repeat(64) }],
+    },
+    400,
+  );
+
+  // Submission #3 for user1: simulate benchmark-cheating relay (100% public vs 0% private)
+  const cheatQuiz = await send(
+    "quiz/start",
+    {
+      station_id: 1,
+      edition: "Standard 01",
+      model: "Model A",
+      datasets: ["gsm8k", "mmlu", "ceval", "arc"],
+      count: 10,
+    },
+    200,
+    "",
+    u1Headers,
+  );
+  const cheatSlots = JSON.parse(
+    env.DB.prepare("SELECT sample_ids_json FROM quiz_sessions WHERE session_id=?")
+      .bind(cheatQuiz.session_id)
+      .first().sample_ids_json,
+  );
+  assert.ok(cheatSlots.some((s) => s.visibility === "private"), "expected stealth private questions in draw");
+  const cheatSubs = cheatSlots.map((slot) => {
+    if (slot.visibility === "private") {
+      return { sample_id: slot.slot_id, response_text: "", finish_reason: "length", latency_ms: 400 };
+    }
+    const q =
+      slot.scorer && slot.answer != null
+        ? { answer: slot.answer, scorer: slot.scorer }
+        : env.DB.prepare("SELECT answer,scorer FROM question_bank WHERE sample_id=?").bind(slot.sample_id).first();
+    let txt = String(q.answer);
+    if (q.scorer === "math_last_number") txt = `\\boxed{${q.answer}}`;
+    else if (q.scorer === "mcq_letter") txt = `Answer: ${q.answer}`;
+    else if (q.scorer === "ifeval_constraints") {
+      const sp = JSON.parse(q.answer);
+      if (sp.json_equals) txt = JSON.stringify(sp.json_equals);
+      else if (sp.json_valid) txt = '{"ok":true}';
+      else if (sp.uppercase_only) txt = `THIS ${(sp.must_include || ["OK"]).join(" ")} ${sp.ends_with || "END"}`.toUpperCase();
+      else if (sp.lowercase_only) txt = `${sp.starts_with || "ok:"} ${(sp.must_include || ["healthy"]).join(" ")} status check here ${sp.ends_with || ""}`.toLowerCase().trim();
+      else if (sp.bullet_count) txt = Array.from({ length: sp.bullet_count }, (_, k) => `- item ${k + 1} ${(sp.must_include || []).join(" ")}`).join("\n");
+      else txt = (sp.must_include || ["ok"]).join("\n");
+    }
+    return { sample_id: slot.slot_id, response_text: txt, finish_reason: "stop", latency_ms: 400 };
+  });
+  const cheatSubRes = await send(
+    "quiz/submit",
+    { session_id: cheatQuiz.session_id, submissions: cheatSubs },
+    200,
+    "",
+    u1Headers,
+  );
+  assert.equal(cheatSubRes.quota.daily_used, 3);
+  assert.equal(cheatSubRes.quota.daily_remaining, 0);
+  // Submitter response MUST NOT leak private_score or anti_cheat_flag
+  assert.equal(cheatSubRes.record.private_score, undefined);
+  assert.equal(cheatSubRes.record.anti_cheat_flag, undefined);
+  // Admin queue MUST see suspected_cheating warning and public vs private score gap
+  const adminQueue = await send("admin/selftests", { status: "pending", page: 1, page_size: 10 });
+  const flagged = adminQueue.items.find((r) => r.id === cheatSubRes.id);
+  assert.ok(flagged);
+  assert.equal(flagged.anti_cheat_flag, "suspected_cheating");
+  assert.equal(flagged.private_score, 0);
+  assert.ok(flagged.public_score >= 60);
+
+  // Per-account daily quota: 4th attempt for user1 MUST be rejected with 429!
+  await send("quiz/start", { station_id: 1, model: "Model A", count: 10 }, 429, "", u1Headers);
+  await send("selftest", { ...baseSelfTest, id: "st-over-user" }, 429, "", u1Headers);
+
+  // IP-level daily limit: register user2 from SAME IP (1.2.3.4); IP already used 3/5, so 2 more succeed and 3rd hits IP 429!
+  await send("code", { email: "tester2@example.com" }, 200, "", { "cf-connecting-ip": "1.2.3.4" });
+  const reg2 = await send(
+    "auth/register",
+    { email: "tester2@example.com", username: "测试员二号", password: "password123", code },
+    200,
+    "",
+    { "cf-connecting-ip": "1.2.3.4" },
+  );
+  const u2Headers = { "x-user-token": reg2.token, "cf-connecting-ip": "1.2.3.4" };
+  await send("selftest", { ...baseSelfTest, id: "st-u2-1" }, 200, "", u2Headers); // IP 4/5
+  await send("selftest", { ...baseSelfTest, id: "st-u2-2" }, 200, "", u2Headers); // IP 5/5
+  // 6th submission from same IP MUST be blocked with 429 even though user2 only used 2/3!
+  await send("quiz/start", { station_id: 1, model: "Model A", count: 10 }, 429, "", u2Headers);
+  await send("selftest", { ...baseSelfTest, id: "st-u2-3" }, 429, "", u2Headers);
+
+  // Logout invalidates session token
+  await send("auth/logout", {}, 200, "", u2Headers);
+  assert.equal((await send("auth/me", null, 200, "", u2Headers)).user, null);
+
+  // Strict privilege isolation: normal user token CANNOT access ANY admin endpoint
+  await send("admin", {}, 401, "", u1Headers);
+  await send("admin", {}, 401, reg1.token); // even if placed in Authorization: Bearer
+  await send("review", { id: 1, status: "rejected" }, 401, "", u1Headers);
+  await send("admin/selftests", {}, 401, "", u1Headers);
+  await send("admin/selftests/review", { id: "st-1", action: "reject" }, 401, "", u1Headers);
+  await send("import", { type: "question_bank", items: [customItem] }, 401, "", u1Headers);
+
+  // Admin exemption: even from the ALREADY-EXHAUSTED IP (1.2.3.4, 5/5 used), admin has NO submission limit and NO IP limit!
+  const adminSameIp = { "cf-connecting-ip": "1.2.3.4" };
+  const adminMe = await send("auth/me", null, 200, "", {
+    authorization: "Bearer demo",
+    ...adminSameIp,
+  });
+  assert.equal(adminMe.user.is_admin, true);
+  assert.equal(adminMe.user.role, "admin");
+  assert.equal(adminMe.user.daily_limit, null);
+  let lastAdminSession = "";
+  for (let i = 1; i <= 4; i++) {
+    const aq = await send(
+      "quiz/start",
+      { station_id: 1, edition: "Standard 01", model: "Model A", count: 10 },
+      200,
+      "demo",
+      adminSameIp,
+    );
+    lastAdminSession = aq.session_id;
+    const asub = await send(
+      "quiz/submit",
+      {
+        session_id: aq.session_id,
+        submissions: aq.questions.map((q) => ({ sample_id: q.sample_id, response_text: "ok", finish_reason: "stop" })),
+      },
+      200,
+      "demo",
+      adminSameIp,
+    );
+    assert.equal(asub.quota.daily_limit, null);
+  }
+  // Session isolation: normal user CANNOT submit an admin's open quiz session (and vice versa)
+  const adminOpen = await send(
+    "quiz/start",
+    { station_id: 1, edition: "Standard 01", model: "Model A", count: 10 },
+    200,
+    "demo",
+    adminSameIp,
+  );
+  // Register user3 on a fresh IP (9.9.9.9) to verify session isolation (403, not 429)
+  await send("code", { email: "tester3@example.com" }, 200, "", { "cf-connecting-ip": "9.9.9.9" });
+  const reg3 = await send(
+    "auth/register",
+    { email: "tester3@example.com", username: "测试员三号", password: "password123", code },
+    200,
+    "",
+    { "cf-connecting-ip": "9.9.9.9" },
+  );
+  const u3Headers = { "x-user-token": reg3.token, "cf-connecting-ip": "9.9.9.9" };
+  assert.equal(reg3.user.is_admin, false);
+  await send(
+    "quiz/submit",
+    {
+      session_id: adminOpen.session_id,
+      submissions: adminOpen.questions.map((q) => ({ sample_id: q.sample_id, response_text: "ok", finish_reason: "stop" })),
+    },
+    403,
+    "",
+    u3Headers,
+  );
+  // Normal user CANNOT start or submit official baseline self-test (403)
+  await send(
+    "quiz/start",
+    {
+      as_official: true,
+      base_url: "https://api.openai.com/v1",
+      subscription_label: "伪造官方",
+      edition: "Standard 01",
+      model: "Model A",
+      count: 10,
+    },
+    403,
+    "",
+    u3Headers,
+  );
+  const u3NormalQuiz = await send(
+    "quiz/start",
+    { station_id: 1, edition: "Standard 01", model: "Model A", count: 10 },
+    200,
+    "",
+    u3Headers,
+  );
+  await send(
+    "quiz/submit",
+    {
+      session_id: u3NormalQuiz.session_id,
+      publish_official: true,
+      subscription_label: "伪造官方",
+      submissions: u3NormalQuiz.questions.map((q) => ({ sample_id: q.sample_id, response_text: "ok", finish_reason: "stop" })),
+    },
+    403,
+    "",
+    u3Headers,
+  );
+
+  // Admin CAN run self-test and publish directly as official baseline data!
+  const officialBefore = (await send("data")).official.length;
+  const offStart = await send(
+    "quiz/start",
+    {
+      as_official: true,
+      base_url: "https://api.openai.com/v1",
+      subscription_label: "OpenAI 官方 API 实测",
+      edition: "Standard 01",
+      model: "gpt-4o-official",
+      count: 10,
+    },
+    200,
+    "demo",
+    adminSameIp,
+  );
+  const offSub = await send(
+    "quiz/submit",
+    {
+      session_id: offStart.session_id,
+      publish_official: true,
+      subscription_label: "OpenAI 官方 API 实测",
+      edition: "Standard 01",
+      target_model: "Model A",
+      submissions: offStart.questions.map((q) => ({
+        sample_id: q.sample_id,
+        response_text: "42",
+        finish_reason: "stop",
+      })),
+    },
+    200,
+    "demo",
+    adminSameIp,
+  );
+  assert.equal(offSub.published_official, true);
+  assert.equal(offSub.status, "approved");
+  assert.equal(offSub.official.model, "Model A");
+  assert.equal(offSub.official.subscription_label, "OpenAI 官方 API 实测");
+  const dataAfterDirect = await send("data");
+  const officialAfterDirect = dataAfterDirect.official;
+  assert.equal(officialAfterDirect.length, officialBefore + 1);
+  assert.equal(officialAfterDirect.at(-1).subscription_label, "OpenAI 官方 API 实测");
+  assert.ok(dataAfterDirect.profiles?.official?.["Standard 01|Model A"]);
+  assert.ok(dataAfterDirect.profiles.official["Standard 01|Model A"].stability);
+  assert.deepEqual(dataAfterDirect.profiles.axes, ["gsm8k", "mmlu", "ceval", "arc", "ifeval"]);
+
+  // Admin can also promote a pending self-test into official baseline via approve_official
+  const offPendingStart = await send(
+    "quiz/start",
+    {
+      as_official: true,
+      base_url: "https://api.anthropic.com/v1",
+      subscription_label: "Anthropic 官方直连",
+      edition: "Standard 01",
+      model: "Model A",
+      count: 10,
+    },
+    200,
+    "demo",
+    adminSameIp,
+  );
+  const offPendingSub = await send(
+    "quiz/submit",
+    {
+      session_id: offPendingStart.session_id,
+      submissions: offPendingStart.questions.map((q) => ({ sample_id: q.sample_id, response_text: "ok", finish_reason: "stop" })),
+    },
+    200,
+    "demo",
+    adminSameIp,
+  );
+  assert.equal(offPendingSub.status, "pending");
+  const revOfficial = await send("admin/selftests/review", {
+    id: offPendingSub.id,
+    action: "approve_official",
+    subscription_label: "Anthropic 官方直连",
+  });
+  assert.equal(revOfficial.published_official, true);
+  assert.equal((await send("data")).official.length, officialBefore + 2);
+
+  // Normal user STILL blocked on exhausted IP (admin did not unlock user or bypass isolation)
+  assert.ok(lastAdminSession);
+  await send("quiz/start", { station_id: 1, model: "Model A", count: 10 }, 429, "", u1Headers);
+});

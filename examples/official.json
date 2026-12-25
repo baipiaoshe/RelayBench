@@ -1,0 +1,11 @@
+{
+  "type": "official",
+  "id": "ref-1",
+  "edition": "Standard 01",
+  "model": "Model A",
+  "label": "官方订阅",
+  "start": 1767000000,
+  "end": 1767000300,
+  "samples": ["q1", "q2"],
+  "score": 90
+}

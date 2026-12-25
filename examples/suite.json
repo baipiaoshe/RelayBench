@@ -1,0 +1,9 @@
+{
+  "type": "suite",
+  "edition": "Standard 01",
+  "model": "Model A",
+  "protocol": "chat",
+  "version": "v1",
+  "region": "US",
+  "samples": ["q1", "q2"]
+}

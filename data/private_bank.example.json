@@ -1,0 +1,31 @@
+{
+  "type": "question_bank",
+  "visibility": "private",
+  "description": "私有防作弊题库示例模板。请复制为 data/private_bank.json（已被 .gitignore 忽略）并替换为管理员自有原创题目，切勿将真实私有题库提交至公开仓库。",
+  "items": [
+    {
+      "dataset": "gsm8k",
+      "sample_id": "priv-example#0001",
+      "visibility": "private",
+      "prompt": "A relay cluster has 7 nodes. Each node handles 145 requests per hour for 6 hours, except 2 nodes go offline for the final 2 hours. How many total requests did the cluster handle? Put your final numerical answer in \\boxed{...}.",
+      "scorer": "math_last_number",
+      "answer": "5510",
+      "meta": {
+        "subset": "private_anti_cheat"
+      },
+      "sha256": "c6d9818dcc4eabda08cea4b54a43ce74912aa148f0197a5d649fef3d6232331e"
+    },
+    {
+      "dataset": "ifeval",
+      "sample_id": "priv-example#0002",
+      "visibility": "private",
+      "prompt": "Output ONLY a minified JSON object (no markdown fences) with keys \"node\" set to \"canary\" and \"ok\" set to true.",
+      "scorer": "ifeval_constraints",
+      "answer": "{\"json_valid\":true,\"no_markdown_fence\":true,\"json_equals\":{\"node\":\"canary\",\"ok\":true}}",
+      "meta": {
+        "subset": "private_anti_cheat"
+      },
+      "sha256": "10da274750661fcf165216978cc08c0d02e7e52268cd2c3688ea30bbba413a35"
+    }
+  ]
+}

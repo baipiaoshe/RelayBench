@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>RelayBench · 中转站真实能力与稳定性监测</title>
+    <script>
+      (function () {
+        var t = "dark";
+        try {
+          var s = localStorage.getItem("relaybench_theme");
+          if (s === "light" || s === "dark") t = s;
+        } catch (_) {}
+        document.documentElement.setAttribute("data-theme", t);
+      })();
+    </script>
+    <style>
+      /*style*/
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <nav>
+        <a class="brand" href="#top" aria-label="RelayBench">
+          <svg class="brand-mark" viewBox="0 0 28 28" width="26" height="26" aria-hidden="true">
+            <path d="M5.5 21.5 A11 11 0 1 1 22.5 21.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" opacity="0.32" />
+            <path d="M5.5 21.5 A11 11 0 0 1 21 8" fill="none" stroke="var(--accent)" stroke-width="2.6" stroke-linecap="round" />
+            <line x1="14" y1="15" x2="21.5" y2="9.5" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" />
+          </svg>
+          <b>relaybench</b>
+        </a>
+        <span id="mode"></span>
+
+        <div class="nav-links">
+          <a href="#leaderboard-section">榜单</a>
+          <a href="#trend-section">降智与趋势</a>
+          <a href="#efficiency-section">表现与消耗</a>
+          <a href="#selftest-section">前端自测</a>
+          <button type="button" class="nav-link-btn" id="open-compare-nav">多站对比</button>
+        </div>
+
+        <div class="push"></div>
+
+        <div class="nav-utils">
+          <button type="button" class="alert-pill" id="alert-pill" title="查看异常与波动预警">
+            <span class="dot amber"></span>
+            <span id="alert-pill-text">监测正常</span>
+          </button>
+          <button type="button" class="ghost-btn" id="open-selftest-nav">前端自测</button>
+          <button type="button" class="ghost-btn" id="auth-btn">登录 / 注册</button>
+          <button type="button" class="ghost-btn" id="manage">管理</button>
+          <button type="button" class="cta-sm" id="apply">＋ 提交中转站</button>
+          <button type="button" class="icon-btn" id="theme-toggle" aria-label="切换深浅色主题" title="切换深浅色主题">☀</button>
+        </div>
+      </nav>
+    </header>
+
+    <div id="alert-popover" class="popover hidden" role="region" aria-label="中转站异常预警"></div>
+
+    <main id="top">
+      <!-- Hero + Dual Multi-Dimensional Radar Showcase -->
+      <section class="hero-wrap">
+        <div class="hero-header">
+          <div class="hero-copy">
+            <div class="ticker-row" id="hero-tickers"></div>
+            <h1 class="hero-title">中转站真实能力与稳定性监测</h1>
+            <p class="hero-sub">
+              使用统一的 EvalScope 测试集对比中转站服务稳定性与模型五维智能度，同图叠加官方实测轮廓（黄色虚线，按真实得分绘制）；支持填入自有 API Key 在浏览器直连自测，测完即清。
+            </p>
+            <div class="hero-ctas">
+              <a class="cta-pill" href="#leaderboard-section">查看完整榜单 →</a>
+              <button type="button" class="cta-outline" id="hero-selftest-btn">前端自测（自带 Key）→</button>
+              <a class="text-link" href="#trend-section">降智趋势 →</a>
+              <a class="text-link" href="#efficiency-section">Token 效率 →</a>
+            </div>
+            <div class="hero-stats" id="hero-stats"></div>
+            <div class="station-strip" id="hero-station-strip"></div>
+          </div>
+        </div>
+
+        <div class="radar-showcase" id="dial-panel">
+          <div class="radar-topbar">
+            <div class="radar-topbar-left">
+              <span class="dial-caption" id="dial-caption">多维能力轮廓 · Top 5</span>
+              <span class="sub" id="radar-scope-note">蓝线为选中中转站实测，黄虚线为官方实测对照（均按真实得分绘制）</span>
+            </div>
+            <button type="button" class="chip-btn" id="dial-toggle">拆开看</button>
+          </div>
+
+          <div class="dial-selector" id="dial-selector"></div>
+
+          <div class="radar-dual-grid" id="dial-stage"></div>
+        </div>
+
+        <div class="latest-strip" id="latest-strip"></div>
+      </section>
+
+      <!-- Main Leaderboard Section -->
+      <section class="section-block" id="leaderboard-section">
+        <div class="board-head">
+          <div class="model-tabs" id="tabs"></div>
+          <div class="board-head-right">
+            <select id="edition" aria-label="测试批次"></select>
+            <button type="button" class="chip-btn" id="explain-toggle">评分说明 ⌄</button>
+          </div>
+        </div>
+
+        <div id="explain-panel" class="explain-box hidden">
+          <div class="explain-grid">
+            <div><b>综合得分</b><small>每题仅按末次尝试计分；非正常结束（截断、异常、失败）计 0 分；综合榜仅对全覆盖模型的站点等权平均。</small></div>
+            <div><b>已知 Token 与覆盖</b><small>汇总全部请求（含重试）已返回的 Token；缺失用量如实显示覆盖请求数，不伪造为 0 消耗。</small></div>
+            <div><b>截断率</b><small>结束原因为 <code>length</code> / <code>max_tokens</code> 占总请求比例，反映中转站是否暗调输出上限。</small></div>
+            <div><b>结束异常与失败率</b><small>监控非正常 <code>finish_reason</code>、超时、限流及网络错误，识别不稳定节点与偷工减料行为。</small></div>
+          </div>
+        </div>
+
+        <div class="filter-bar">
+          <p class="filter-desc" id="board-subtitle">按本期最新完整实测排名 · 点击站点切换趋势，点击「+」加入多站对比</p>
+          <div class="filter-controls">
+            <div class="seg-pills" id="board-filter">
+              <button type="button" data-filter="all" class="active">全部站点</button>
+              <button type="button" data-filter="complete">全覆盖</button>
+              <button type="button" data-filter="healthy">低异常 &lt;5%</button>
+            </div>
+            <input type="search" id="board-search" class="search-input" placeholder="搜索中转站或域名…" aria-label="搜索中转站" />
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="scroll" id="board"></div>
+          <div id="board-pager" class="pager"></div>
+        </div>
+        <div class="table-legend">
+          <span><i class="best-dot"></i> 各维度最优表现</span>
+          <span class="push"></span>
+          <button type="button" class="chip-btn" id="open-compare-table">多站对比 →</button>
+        </div>
+      </section>
+
+      <!-- Degradation & Historical Trend + Tools Bento -->
+      <section class="section-block" id="trend-section">
+        <div class="section-head">
+          <div>
+            <h2>降智监测与历史走势</h2>
+            <p class="sub">按测试结束时间等比例绘制中转站得分曲线，并叠加同批次同模型的官方订阅实测基准（虚线）计算实时分差</p>
+          </div>
+        </div>
+        <div class="card chart-card" id="chart"></div>
+      </section>
+
+      <!-- Performance vs Token Consumption Scatter Plot -->
+      <section class="section-block" id="efficiency-section">
+        <div class="section-head">
+          <div>
+            <h2>得分与消耗 · 效率前沿</h2>
+            <p class="sub">横轴为均题已知 Token 消耗，纵轴为实测得分；越靠左上说明相同测试集上得分越高、消耗越低</p>
+          </div>
+          <button type="button" class="chip-btn dark" id="pareto-toggle" aria-pressed="true">✦ 效率前沿</button>
+        </div>
+        <div class="scatter-layout">
+          <div class="card scatter-side" id="scatter-side"></div>
+          <div class="card scatter-main" id="scatter-main"></div>
+        </div>
+      </section>
+
+      <!-- Frontend Self-Test Section -->
+      <section class="section-block" id="selftest-section">
+        <div class="section-head">
+          <div>
+            <h2>前端自测 · 浏览器直连评测</h2>
+            <p class="sub">请求直接从浏览器发往目标中转站，服务端不接触 API Key；测完或中止后立即清除内存中的 Key，只保留脱敏指标</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="cta-pill" id="open-selftest-main">开始前端自测 →</button>
+          </div>
+        </div>
+
+        <div class="bento-3">
+          <article class="card info-tile">
+            <span class="tile-tag">后端盲评 · 零密钥</span>
+            <h3>随机抽题不下发答案，Key 不离开浏览器</h3>
+            <p>后端签发一次性 <code>session_id</code> 与 Merkle 承诺，自动抽取 10–50 道均衡题目；浏览器直连推理后清除 Key，后端判分后立即丢弃正文。</p>
+          </article>
+          <article class="card info-tile">
+            <span class="tile-tag">EvalScope 规则判分</span>
+            <h3>覆盖 GSM8K / MMLU / C-Eval / ARC / IFEval</h3>
+            <p>内置纯 JS 评分器，同步混入私有题、选项重排、动态出题与 3 轮拆分探针，记录 TTFT、延迟、吞吐、截断/异常率与返回模型名差异。</p>
+          </article>
+          <article class="card info-tile">
+            <span class="tile-tag">先审后公开</span>
+            <h3>提交入待审队列，审核后可并入主榜</h3>
+            <p>普通提交默认进入 <code>pending</code> 状态对外不可见；管理员核验防作弊指标与 Merkle Proof 后，可公开至自测墙或并入主排行榜。</p>
+          </article>
+        </div>
+
+        <div class="card selftest-history-card">
+          <div class="history-head">
+            <div class="seg-pills" id="selftest-tabs">
+              <button type="button" data-st-tab="community" class="active">已审核自测墙</button>
+              <button type="button" data-st-tab="local">本机提交记录</button>
+            </div>
+            <div class="head-actions">
+              <span class="sub" id="bank-meta"></span>
+              <button type="button" class="chip-btn hidden" id="clear-local-selftests">清空本机记录</button>
+            </div>
+          </div>
+          <div class="scroll" id="selftest-history"></div>
+          <div id="selftest-pager" class="pager"></div>
+        </div>
+      </section>
+
+      <footer class="site-footer">
+        <div>
+          <b>RelayBench</b> · 中转站真实能力与稳定性监测 · 网站不持有模型 Key、不请求投稿地址
+        </div>
+        <div class="footer-note">
+          按本期最新完整测试排名 · 综合分为全覆盖模型等权平均 · 点击站点查看历史与对照差值
+        </div>
+      </footer>
+    </main>
+
+    <!-- Floating Multi-Station Comparison Dock -->
+    <div id="compare-dock" class="compare-dock hidden" role="region" aria-label="多站对比栏"></div>
+
+    <!-- Main Modal Dialog (compatible with smoke.js) -->
+    <dialog>
+      <button id="close" aria-label="关闭">×</button>
+      <article></article>
+      <p id="message" role="status"></p>
+    </dialog>
+
+    <script type="module">
+      /*app*/
+    </script>
+  </body>
+</html>

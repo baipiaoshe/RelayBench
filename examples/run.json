@@ -1,0 +1,28 @@
+{
+  "type": "run",
+  "id": "test-1",
+  "station": 1,
+  "edition": "Standard 01",
+  "model": "Model A",
+  "start": 1767000000,
+  "end": 1767000300,
+  "samples": ["q1", "q2"],
+  "attempts": [
+    { "sample": "q1", "time": 1767000001, "error": "timeout" },
+    {
+      "sample": "q1",
+      "time": 1767000020,
+      "finish_reason": "stop",
+      "input": 82,
+      "output": 591,
+      "score": 1
+    },
+    {
+      "sample": "q2",
+      "time": 1767000090,
+      "finish_reason": "length",
+      "input": 100,
+      "output": 1000
+    }
+  ]
+}
