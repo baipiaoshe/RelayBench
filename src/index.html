@@ -104,6 +104,7 @@
             <button type="button" class="chip-btn" id="explain-toggle">评分说明 ⌄</button>
           </div>
         </div>
+        <div id="effort-subbar" class="effort-subbar hidden"></div>
 
         <div id="explain-panel" class="explain-box hidden">
           <div class="explain-grid">
@@ -117,6 +118,10 @@
         <div class="filter-bar">
           <p class="filter-desc" id="board-subtitle">按本期最新完整实测排名 · 点击站点切换趋势，点击「+」加入多站对比</p>
           <div class="filter-controls">
+            <div class="seg-pills" id="board-view-mode" aria-label="榜单视角">
+              <button type="button" data-bview="stations" class="active">中转站榜</button>
+              <button type="button" data-bview="models">模型档位榜</button>
+            </div>
             <div class="seg-pills" id="board-filter">
               <button type="button" data-filter="all" class="active">全部站点</button>
               <button type="button" data-filter="complete">全覆盖</button>

@@ -14,7 +14,116 @@ const $ = (s) => document.querySelector(s),
 const LOCAL_ST_KEY = "relaybench_selftest_history";
 const USER_TOKEN_KEY = "relaybench_user_token";
 const ADMIN_PRESET_COOKIE = "relaybench_admin_presets";
+const MODEL_CACHE_INDEX_COOKIE = "relaybench_mc_idx";
+const MODEL_CACHE_PREFIX = "relaybench_mc_";
+const MODEL_CACHE_MAX_SITES = 3;
+const MODEL_CACHE_MAX_BYTES = 3400;
 const CMP_COLORS = ["#7492ff", "#22c55e", "#f5a524", "#e879f9"];
+
+function shortUrlKey(url) {
+  let h = 2166136261;
+  for (let i = 0; i < url.length; i++) {
+    h ^= url.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36).slice(0, 8);
+}
+
+function normCacheUrl(raw) {
+  try {
+    return normalizeBaseUrl(raw).toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function readModelCacheIndex() {
+  try {
+    const raw = readCookie(MODEL_CACHE_INDEX_COOKIE);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x) => x && typeof x.k === "string" && typeof x.u === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadModelCache(rawUrl) {
+  const u = normCacheUrl(rawUrl);
+  if (!u) return null;
+  const idx = readModelCacheIndex();
+  const entry = idx.find((x) => x.u === u);
+  if (!entry) return null;
+  const packed = readCookie(`${MODEL_CACHE_PREFIX}${entry.k}`);
+  if (!packed) return null;
+  const list = packed.split("*").filter(Boolean);
+  if (!list.length) return null;
+  return {
+    url: u,
+    models: list,
+    total: Number(entry.n) || list.length,
+    fetched_at: Number(entry.t) || 0,
+    truncated: (Number(entry.n) || list.length) > list.length,
+  };
+}
+
+function saveModelCache(rawUrl, modelIds, priorityModel = "") {
+  // Stores ONLY public model IDs per base_url in local Cookie — NEVER stores API Key!
+  const u = normCacheUrl(rawUrl);
+  if (!u) return null;
+  const cleanSet = new Set();
+  for (const id of modelIds || []) {
+    const s = String(id || "").trim().replaceAll("*", "");
+    if (s && s.length <= 120) cleanSet.add(s);
+  }
+  const allIds = [...cleanSet].sort((a, b) => a.localeCompare(b));
+  if (!allIds.length) return null;
+
+  // If list exceeds single-cookie byte budget, prioritize models matching current model prefix first
+  const prioPrefix = parseModelEffort(priorityModel).base.replace(/-(low|medium|high|xhigh|max)$/i, "").toLowerCase();
+  const ordered = prioPrefix
+    ? [
+        ...allIds.filter((id) => id.toLowerCase().startsWith(prioPrefix)),
+        ...allIds.filter((id) => !id.toLowerCase().startsWith(prioPrefix)),
+      ]
+    : allIds;
+
+  const kept = [];
+  let encodedLen = 0;
+  for (const id of ordered) {
+    const part = encodeURIComponent(id);
+    const add = (kept.length ? 1 : 0) + part.length;
+    if (encodedLen + add > MODEL_CACHE_MAX_BYTES) break;
+    kept.push(id);
+    encodedLen += add;
+  }
+  if (!kept.length) return null;
+  kept.sort((a, b) => a.localeCompare(b));
+
+  const k = shortUrlKey(u);
+  const nowSec = Math.floor(Date.now() / 1000);
+  writeCookie(`${MODEL_CACHE_PREFIX}${k}`, kept.join("*"));
+
+  const prev = readModelCacheIndex().filter((x) => x.u !== u && x.k !== k);
+  const next = [{ k, u, t: nowSec, n: allIds.length }, ...prev];
+  const evicted = next.slice(MODEL_CACHE_MAX_SITES);
+  for (const old of evicted) {
+    writeCookie(`${MODEL_CACHE_PREFIX}${old.k}`, "", 0);
+  }
+  writeCookie(
+    MODEL_CACHE_INDEX_COOKIE,
+    JSON.stringify(next.slice(0, MODEL_CACHE_MAX_SITES)),
+  );
+  return {
+    url: u,
+    models: kept,
+    total: allIds.length,
+    fetched_at: nowSec,
+    truncated: allIds.length > kept.length,
+  };
+}
 
 function readCookie(name) {
   const prefix = `${name}=`;
@@ -69,6 +178,7 @@ function sanitizeAdminPreset(raw) {
     max_tokens: maxTokens,
     timeout,
     stream: raw?.stream !== false,
+    efforts: normalizeEfforts(raw?.efforts),
     publish_official: officialMode ? raw?.publish_official !== false : false,
     saved_at: Number(raw?.saved_at) || Math.floor(Date.now() / 1000),
   };
@@ -149,12 +259,14 @@ let data,
     }
   })(),
   model = "",
+  baseModel = "",
   focus = "",
   station,
   dialIndex = 0,
   dialExpanded = false,
   radarShowRelay = true,
   radarShowOfficial = true,
+  boardView = "stations",
   boardFilter = "all",
   boardSearch = "",
   boardPage = 1,
@@ -162,6 +274,12 @@ let data,
   scatterFocusId = null,
   showPareto = true,
   compareIds = [],
+  compareTierKeys = [],
+  expandedStationKeys = new Set(),
+  expandedModelGroups = new Set(),
+  activeDrawerTierByKey = new Map(),
+  modelGroups = [],
+  modelBoardList = [],
   stTab = "community",
   stPage = 1,
   stPageSize = 10,
@@ -400,10 +518,72 @@ async function load() {
   renderSelfTestHistory();
 }
 
+const EFFORT_DISPLAY_ORDER = ["low", "medium", "high", "xhigh", "max", "default"];
+
+function groupModelsByBase(modelList) {
+  const map = new Map();
+  for (const m of modelList) {
+    const parsed = parseModelEffort(m);
+    const eff = parsed.effort || "default";
+    if (!map.has(parsed.base)) map.set(parsed.base, []);
+    const arr = map.get(parsed.base);
+    if (!arr.some((x) => x.model === m)) arr.push({ model: m, effort: eff });
+  }
+  return [...map.entries()].map(([base, variants]) => ({
+    base,
+    variants: variants.sort(
+      (a, b) =>
+        EFFORT_DISPLAY_ORDER.indexOf(a.effort) - EFFORT_DISPLAY_ORDER.indexOf(b.effort),
+    ),
+  }));
+}
+
+function syncUrlTierParams() {
+  try {
+    const u = new URL(location.href);
+    if (expandedModelGroups.size) {
+      u.searchParams.set("expanded", [...expandedModelGroups].join(","));
+    } else {
+      u.searchParams.delete("expanded");
+    }
+    if (compareTierKeys.length) {
+      u.searchParams.set("compare", compareTierKeys.join(","));
+    } else {
+      u.searchParams.delete("compare");
+    }
+    history.replaceState(null, "", u.pathname + u.search + u.hash);
+  } catch {}
+}
+
+(() => {
+  try {
+    const sp = new URLSearchParams(location.search);
+    const exp = sp.get("expanded");
+    if (exp) {
+      for (const item of exp.split(",")) {
+        const clean = item.trim();
+        if (clean) expandedModelGroups.add(clean);
+      }
+      if (expandedModelGroups.size) boardView = "models";
+    }
+    const cmp = sp.get("compare");
+    if (cmp) {
+      for (const item of cmp.split(",")) {
+        const clean = item.trim();
+        if (clean && compareTierKeys.length < 4 && !compareTierKeys.includes(clean)) {
+          compareTierKeys.push(clean);
+        }
+      }
+      if (compareTierKeys.length && !exp) boardView = "models";
+    }
+  } catch {}
+})();
+
 edition.onchange = () => {
-  model = focus = "";
+  model = baseModel = focus = "";
   dialIndex = 0;
   boardPage = 1;
+  expandedStationKeys.clear();
   render();
 };
 
@@ -467,33 +647,156 @@ const head =
 function render() {
   const same = (r) => r.edition === edition.value;
   models = data.suites.filter(same).map((s) => s.model);
+  modelGroups = groupModelsByBase(models);
   all = data.runs.filter(same);
+  if (baseModel && !modelGroups.some((g) => g.base === baseModel)) {
+    baseModel = "";
+    model = "";
+  }
+  if (model && !models.includes(model)) model = "";
   if (!models.includes(focus)) focus = models[0] || "";
 
-  // Model Tabs
-  $("#tabs").innerHTML = ["", ...models]
-    .map(
-      (m, i) =>
-        `<button class="${model === m ? "active" : ""}" data-tab="${i}">${esc(m || "综合排行")}</button>`,
-    )
-    .join("");
+  // Sync board view switcher pills
+  for (const b of $$("#board-view-mode button")) {
+    b.classList.toggle("active", b.dataset.bview === boardView);
+  }
+  if ($("#board-filter")) {
+    $("#board-filter").classList.toggle("hidden", boardView === "models");
+  }
+  if ($("#board-search")) {
+    $("#board-search").placeholder =
+      boardView === "models" ? "搜索模型或档位…" : "搜索中转站或域名…";
+  }
+
+  // Model Tabs (grouped by base model; single-tier models keep exact name for clean UX)
+  $("#tabs").innerHTML = [
+    `<button class="${!baseModel ? "active" : ""}" data-base="">综合排行</button>`,
+    ...modelGroups.map(
+      (g) =>
+        `<button class="${baseModel === g.base ? "active" : ""}" data-base="${esc(g.base)}">${esc(g.base)}${g.variants.length > 1 ? `<span class="tab-tier-count">${g.variants.length} 档</span>` : ""}</button>`,
+    ),
+  ].join("");
+
   $("#tabs").onclick = (e) => {
-    if (e.target.dataset.tab) {
-      model = models[e.target.dataset.tab - 1] || "";
-      if (model) focus = model;
-      dialIndex = 0;
-      render();
+    const btn = e.target.closest("button[data-base]");
+    if (!btn) return;
+    const pickedBase = btn.dataset.base || "";
+    baseModel = pickedBase;
+    if (!pickedBase) {
+      model = "";
+    } else {
+      const grp = modelGroups.find((g) => g.base === pickedBase);
+      if (grp && grp.variants.length === 1) {
+        model = grp.variants[0].model;
+        focus = model;
+      } else if (grp) {
+        model = "";
+        const defVar = grp.variants.find((v) => v.effort === "default") || grp.variants[0];
+        if (defVar) focus = defVar.model;
+      }
     }
+    dialIndex = 0;
+    boardPage = 1;
+    render();
   };
 
-  // Aggregate latest complete run per station + model
-  const latest = new Map();
-  for (const r of all)
-    if (!model || model === r.model)
-      latest.set(r.station_id + "|" + r.model, r);
-  const groups = Map.groupBy([...latest.values()], (r) => r.station_id);
+  // Effort Sub-Bar when a multi-tier base model is selected in station view
+  const activeGroup = baseModel
+    ? modelGroups.find((g) => g.base === baseModel)
+    : null;
+  const subbar = $("#effort-subbar");
+  if (subbar) {
+    if (boardView === "stations" && activeGroup && activeGroup.variants.length > 1) {
+      subbar.classList.remove("hidden");
+      const allStationIdsInScope = [...new Set(all.map((r) => r.station_id))];
+      const allExpanded =
+        allStationIdsInScope.length > 0 &&
+        allStationIdsInScope.every((sid) => expandedStationKeys.has(`${sid}|${baseModel}`));
+      subbar.innerHTML = `
+        <div class="effort-subbar-pills">
+          <span class="sub" style="font-size:12px;font-weight:600">${esc(baseModel)} · 智能档位：</span>
+          <button type="button" class="effort-sub-btn ${!model ? "active" : ""}" data-effort-model="">合并各档（最高分代表 · 可展开）</button>
+          ${activeGroup.variants
+            .map(
+              (v) =>
+                `<button type="button" class="effort-sub-btn ${model === v.model ? "active" : ""}" data-effort-model="${esc(v.model)}">${esc(v.effort === "default" ? "default (默认)" : v.effort)}</button>`,
+            )
+            .join("")}
+        </div>
+        ${
+          !model
+            ? `<button type="button" class="chip-btn" id="toggle-all-station-tiers">${allExpanded ? "收起全部档位 ⌃" : "展开全部档位 ⌄"}</button>`
+            : ""
+        }
+      `;
+      subbar.onclick = (e) => {
+        const eb = e.target.closest("[data-effort-model]");
+        if (eb) {
+          model = eb.dataset.effortModel || "";
+          if (model) focus = model;
+          dialIndex = 0;
+          boardPage = 1;
+          render();
+          return;
+        }
+        if (e.target.id === "toggle-all-station-tiers") {
+          if (allExpanded) {
+            for (const sid of allStationIdsInScope)
+              expandedStationKeys.delete(`${sid}|${baseModel}`);
+          } else {
+            for (const sid of allStationIdsInScope)
+              expandedStationKeys.add(`${sid}|${baseModel}`);
+          }
+          render();
+        }
+      };
+    } else {
+      subbar.classList.add("hidden");
+      subbar.innerHTML = "";
+    }
+  }
+
+  // Latest complete run per (station_id, model) across the active edition
+  const latestAll = new Map();
+  for (const r of all) latestAll.set(r.station_id + "|" + r.model, r);
+
+  // Build station-level ranked list according to current (baseModel, model) filter
+  const activeVariants = activeGroup ? activeGroup.variants.map((v) => v.model) : null;
+  const scopedRuns = [...latestAll.values()].filter((r) => {
+    if (model) return r.model === model;
+    if (activeVariants) return activeVariants.includes(r.model);
+    return true;
+  });
+  const groups = Map.groupBy(scopedRuns, (r) => r.station_id);
+  const isMergedBaseMode = Boolean(activeGroup && activeGroup.variants.length > 1 && !model);
+
   const list = [...groups.values()]
     .map((g) => {
+      if (isMergedBaseMode) {
+        // Pick the station's highest-scoring effort tier as representative (ModelDial style)
+        const sortedTiers = [...g].sort((a, b) => {
+          const ea = parseModelEffort(a.model).effort || "default";
+          const eb = parseModelEffort(b.model).effort || "default";
+          return EFFORT_DISPLAY_ORDER.indexOf(ea) - EFFORT_DISPLAY_ORDER.indexOf(eb);
+        });
+        const bestRun = sortedTiers.reduce((best, cur) =>
+          (cur.grade ?? -1) > (best.grade ?? -1) ? cur : best,
+        );
+        const bestEffort = parseModelEffort(bestRun.model).effort || "default";
+        const issue_rate =
+          ((bestRun.truncations || 0) + (bestRun.anomalies || 0) + (bestRun.failures || 0)) /
+          Math.max(1, bestRun.requests || 1);
+        return {
+          ...bestRun,
+          coverage: sortedTiers.length,
+          complete: true,
+          issue_rate,
+          best_effort: bestEffort,
+          best_model: bestRun.model,
+          tier_runs: sortedTiers,
+        };
+      }
+
       const v = {
         ...g.at(-1),
         coverage: g.length,
@@ -519,21 +822,122 @@ function render() {
       v.issue_rate =
         ((v.truncations || 0) + (v.anomalies || 0) + (v.failures || 0)) /
         Math.max(1, v.requests || 1);
+      // In overall view, attach multi-tier base groups that this station has tested
+      if (!baseModel) {
+        v.multi_tier_groups = modelGroups
+          .filter((mg) => mg.variants.length > 1)
+          .map((mg) => ({
+            base: mg.base,
+            runs: mg.variants
+              .map((vr) => latestAll.get(`${v.station_id}|${vr.model}`))
+              .filter(Boolean),
+          }))
+          .filter((mg) => mg.runs.length > 1);
+      }
       return v;
     })
     .sort((a, b) => (b.complete ? b.grade : -1) - (a.complete ? a.grade : -1));
 
   rankedList = list;
+  modelBoardList = buildModelBoardData(latestAll);
   if (!groups.has(station)) station = list[0]?.station_id;
   if (!list.some((r) => r.station_id === scatterFocusId))
     scatterFocusId = list[0]?.station_id ?? null;
 
   renderAlerts(list);
   renderHeroAndDial(list);
-  renderLeaderboard(list);
+  if (boardView === "models") renderModelLeaderboard(modelBoardList);
+  else renderLeaderboard(list);
   chart();
   renderScatter(list);
   renderCompareDock();
+}
+
+function buildModelBoardData(latestAll) {
+  const ed = edition.value;
+  const stProfiles = data?.profiles?.stations || {};
+  const offProfiles = data?.profiles?.official || {};
+  const runsArr = [...latestAll.values()];
+
+  return modelGroups
+    .map((g) => {
+      const tiers = g.variants
+        .map((v) => {
+          const rs = runsArr.filter((r) => r.model === v.model);
+          const offProf = offProfiles[`${ed}|${v.model}`] || null;
+          const offManual = (data.official || [])
+            .filter((o) => o.edition === ed && o.model === v.model)
+            .at(-1);
+          const officialScore = offProf?.score ?? offManual?.score ?? null;
+
+          const grade = rs.length
+            ? rs.reduce((a, r) => a + r.grade, 0) / rs.length
+            : officialScore;
+          if (grade == null) return null;
+
+          const dims = {};
+          for (const ax of EVAL_RADAR_AXES) {
+            const stVals = rs
+              .map((r) => stProfiles[`${ed}|${v.model}|${r.station_id}`]?.dims?.[ax.key])
+              .filter((x) => x != null);
+            if (stVals.length) {
+              dims[ax.key] = Number(
+                (stVals.reduce((a, b) => a + b, 0) / stVals.length).toFixed(1),
+              );
+            } else if (offProf?.dims?.[ax.key] != null) {
+              dims[ax.key] = Number(offProf.dims[ax.key].toFixed(1));
+            } else {
+              dims[ax.key] = null;
+            }
+          }
+
+          const totalReq = rs.reduce((a, r) => a + (r.requests || 0), 0);
+          const totalTrunc = rs.reduce((a, r) => a + (r.truncations || 0), 0);
+          const totalAnom = rs.reduce((a, r) => a + (r.anomalies || 0), 0);
+          const totalFail = rs.reduce((a, r) => a + (r.failures || 0), 0);
+          const issueRate = totalReq
+            ? (totalTrunc + totalAnom + totalFail) / totalReq
+            : 0;
+          const avgTokList = rs
+            .map((r) => (r.known_tokens != null && r.tested ? r.known_tokens / r.tested : null))
+            .filter((x) => x != null);
+          const avgTokens = avgTokList.length
+            ? Math.round(avgTokList.reduce((a, b) => a + b, 0) / avgTokList.length)
+            : null;
+          const topStation = rs.length
+            ? [...rs].sort((a, b) => b.grade - a.grade)[0]
+            : null;
+          const endedAt = rs.length
+            ? Math.max(...rs.map((r) => r.ended_at))
+            : offProf?.ended_at ?? offManual?.ended_at ?? 0;
+
+          return {
+            base: g.base,
+            modelKey: v.model,
+            effort: v.effort,
+            grade: Number(grade.toFixed(2)),
+            officialScore: officialScore != null ? Number(officialScore.toFixed(2)) : null,
+            officialDims: offProf?.dims || null,
+            dims,
+            avgTokens,
+            issueRate,
+            truncRate: totalReq ? totalTrunc / totalReq : 0,
+            anomRate: totalReq ? totalAnom / totalReq : 0,
+            failRate: totalReq ? totalFail / totalReq : 0,
+            totalReq,
+            stationCount: rs.length,
+            topStation,
+            endedAt,
+          };
+        })
+        .filter(Boolean);
+
+      if (!tiers.length) return null;
+      const best = tiers.reduce((b, cur) => (cur.grade > b.grade ? cur : b));
+      return { base: g.base, best, tiers };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.best.grade - a.best.grade);
 }
 
 // --- Alerts Popover ---
@@ -602,14 +1006,15 @@ function polar(cx, cy, r, deg) {
   return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
 }
 
-function getOfficialProfileForScope() {
+function getOfficialProfileForScope(activeStation = null) {
   const offMap = data?.profiles?.official || {};
   const ed = edition.value;
-  if (model) {
-    const exact = offMap[`${ed}|${model}`];
+  const scopedModel = model || activeStation?.best_model || "";
+  if (scopedModel) {
+    const exact = offMap[`${ed}|${scopedModel}`];
     if (exact) return exact;
     const manualList = (data?.official || []).filter(
-      (o) => o.edition === ed && o.model === model,
+      (o) => o.edition === ed && o.model === scopedModel,
     );
     if (manualList.length) {
       const last = manualList.at(-1);
@@ -672,8 +1077,9 @@ function getStationIntelligenceForScope(activeStation) {
   if (!activeStation) return null;
   const stMap = data?.profiles?.stations || {};
   const ed = edition.value;
-  if (model) {
-    return stMap[`${ed}|${model}|${activeStation.station_id}`] || null;
+  const scopedModel = model || activeStation.best_model || "";
+  if (scopedModel) {
+    return stMap[`${ed}|${scopedModel}|${activeStation.station_id}`] || null;
   }
   const matched = models
     .map((m) => stMap[`${ed}|${m}|${activeStation.station_id}`])
@@ -965,9 +1371,10 @@ function renderHeroAndDial(list) {
   const top5 = list.slice(0, 5);
   if (dialIndex >= top5.length) dialIndex = 0;
   const active = top5[dialIndex] || null;
-  const offProfile = getOfficialProfileForScope();
+  const offProfile = getOfficialProfileForScope(active);
   const stIntel = getStationIntelligenceForScope(active);
-  const scopeLabel = model || "综合排行（多模型均值）";
+  const activeScopeModel = model || active?.best_model || baseModel || "";
+  const scopeLabel = activeScopeModel || "综合排行（多模型均值）";
 
   $("#dial-caption").textContent = `${scopeLabel} · 双多维能力对比`;
   $("#radar-scope-note").textContent = offProfile
@@ -1009,9 +1416,11 @@ function renderHeroAndDial(list) {
     ? EVAL_RADAR_AXES.map((ax) => offProfile.dims?.[ax.key] ?? null)
     : null;
 
-  const relayTitle = active ? `${active.name}${model ? ` · ${model}` : ""}` : "暂无中转站实测";
+  const relayTitle = active
+    ? `${active.name}${activeScopeModel ? ` · ${activeScopeModel}` : ""}`
+    : "暂无中转站实测";
   const offTitle = offProfile
-    ? `${offProfile.label}${model ? ` · ${model}` : ""}`
+    ? `${offProfile.label}${activeScopeModel ? ` · ${activeScopeModel}` : ""}`
     : "官方实测基准";
 
   $("#dial-stage").innerHTML =
@@ -1084,8 +1493,163 @@ $("#dial-selector").onclick = (e) => {
   }
 };
 
-// --- Main Leaderboard ---
+// --- Shared ModelDial-Style Drawer & Multi-Tier Helpers ---
+function renderTierDimCardsHTML(activeEffort, dimsObj, officialDimsObj) {
+  return `
+    <div class="tier-dims-head">能力维度明细 · ${esc(activeEffort === "default" ? "default (默认)" : activeEffort)}</div>
+    <div class="tier-dims-grid">
+      ${EVAL_RADAR_AXES.map((ax) => {
+        const val = dimsObj?.[ax.key];
+        const offVal = officialDimsObj?.[ax.key];
+        const diff = val != null && offVal != null ? val - offVal : null;
+        return `<div class="tier-dim-card">
+          <div class="tier-dim-label">
+            <span>${esc(ax.label)}</span>
+            <span class="sub">${esc(ax.tag)}</span>
+          </div>
+          <div class="tier-dim-val">${val != null ? `${val.toFixed(1)}<small>/ 100</small>` : `<span class="sub" style="font-size:14px">待测</span>`}</div>
+          <div class="dial-bar-track" style="margin-top:6px"><div class="dial-bar-fill" style="width:${val != null ? Math.max(2, Math.min(100, val)) : 0}%"></div></div>
+          <div class="tier-dim-foot">
+            ${
+              offVal != null
+                ? `官方 ${offVal.toFixed(1)}${diff != null ? ` · <span class="${diff >= 0 ? "delta-pos" : "delta-neg"}">${diff >= 0 ? "+" : ""}${diff.toFixed(1)}</span>` : ""}`
+                : "暂无同档官方分维对照"
+            }
+          </div>
+        </div>`;
+      }).join("")}
+    </div>
+  `;
+}
+
+function renderStationTierDrawerHTML(r, expandKey) {
+  const ed = edition.value;
+  const stProfiles = data?.profiles?.stations || {};
+  const offProfiles = data?.profiles?.official || {};
+  const groupsToRender =
+    r.tier_runs && r.tier_runs.length > 1
+      ? [{ base: baseModel, runs: r.tier_runs }]
+      : r.multi_tier_groups || [];
+  if (!groupsToRender.length) return "";
+
+  const blocks = groupsToRender
+    .map((grp) => {
+      const grpKey = `${expandKey}|${grp.base}`;
+      const bestRun = grp.runs.reduce((b, c) => ((c.grade ?? -1) > (b.grade ?? -1) ? c : b));
+      const activeModelKey = activeDrawerTierByKey.get(grpKey) || bestRun.model;
+      const activeRun = grp.runs.find((x) => x.model === activeModelKey) || bestRun;
+      const activeEffort = parseModelEffort(activeRun.model).effort || "default";
+
+      const rowsData = grp.runs.map((run) => {
+        const eff = parseModelEffort(run.model).effort || "default";
+        const prof = stProfiles[`${ed}|${run.model}|${r.station_id}`] || null;
+        const offP = offProfiles[`${ed}|${run.model}`] || null;
+        const offMan = (data.official || [])
+          .filter((o) => o.edition === ed && o.model === run.model)
+          .at(-1);
+        const offScore = offP?.score ?? offMan?.score ?? null;
+        const req = Math.max(1, run.requests || 1);
+        const issue =
+          ((run.truncations || 0) + (run.anomalies || 0) + (run.failures || 0)) / req;
+        const avgTok =
+          run.known_tokens != null && run.tested ? Math.round(run.known_tokens / run.tested) : null;
+        return {
+          run,
+          effort: eff,
+          grade: run.grade,
+          offScore,
+          diff: offScore != null ? run.grade - offScore : null,
+          dims: prof?.dims || {},
+          offDims: offP?.dims || null,
+          avgTok,
+          issue,
+        };
+      });
+
+      const maxGrade = Math.max(...rowsData.map((x) => x.grade ?? -1));
+      const axisBest = {};
+      for (const ax of EVAL_RADAR_AXES) {
+        const vs = rowsData.map((x) => x.dims[ax.key]).filter((v) => v != null);
+        axisBest[ax.key] = vs.length ? Math.max(...vs) : null;
+      }
+      const activeRow = rowsData.find((x) => x.run.model === activeRun.model) || rowsData[0];
+
+      return `
+        <div class="tier-drawer-head">
+          <div>
+            <h3 class="tier-drawer-title">${esc(r.name)} · ${esc(grp.base)} · 思考档位</h3>
+            <p class="tier-drawer-sub">${esc(activeEffort)} · 综合分 ${score(activeRun.grade)}${activeRow.diff != null ? `（较官方 ${delta(activeRow.diff)}）` : ""} · 已测 ${rowsData.length} 档</p>
+          </div>
+          <div class="tier-drawer-actions">
+            <button type="button" class="chip-btn" data-jump-tier-model="${esc(activeRun.model)}" data-jump-tier-station="${r.station_id}">定位该档走势 →</button>
+            <button type="button" class="chip-btn" data-collapse-station="${esc(expandKey)}">收起</button>
+          </div>
+        </div>
+        <div class="tier-table-shell">
+          <table class="tier-table-grid">
+            <thead>
+              <tr>
+                <th>实测档位</th>
+                <th>综合分</th>
+                <th>较官方</th>
+                ${EVAL_RADAR_AXES.map((ax) => `<th>${esc(ax.label)}</th>`).join("")}
+                <th>均题 Token</th>
+                <th>异常率</th>
+                <th>切至该档</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rowsData
+                .map((row) => {
+                  const isShown = row.run.model === bestRun.model;
+                  const isActive = row.run.model === activeRun.model;
+                  return `<tr class="tier-child-row ${isActive ? "is-active" : ""}" data-select-drawer-tier="${esc(grpKey)}" data-tier-model="${esc(row.run.model)}">
+                    <td>
+                      <span class="tier-name-cell">
+                        <span class="tier-name-label">${esc(row.effort)}</span>
+                        ${isShown ? `<span class="tier-shown-badge">榜单展示</span>` : ""}
+                      </span>
+                    </td>
+                    <td><span class="tier-score-main ${row.grade === maxGrade ? "tier-best" : ""}">${score(row.grade)}</span></td>
+                    <td class="${row.diff == null ? "" : row.diff >= 0 ? "delta-pos" : "delta-neg"}">${row.diff != null ? delta(row.diff) : "—"}</td>
+                    ${EVAL_RADAR_AXES.map((ax) => {
+                      const v = row.dims[ax.key];
+                      const best = v != null && axisBest[ax.key] != null && v === axisBest[ax.key];
+                      return `<td class="${best ? "tier-best" : ""}">${v != null ? v.toFixed(1) : "—"}</td>`;
+                    }).join("")}
+                    <td>${row.avgTok != null ? row.avgTok.toLocaleString() : "—"}</td>
+                    <td class="${row.issue >= 0.08 ? "rate-bad" : row.issue >= 0.03 ? "rate-warn" : ""}">${pct(row.issue)}</td>
+                    <td><button type="button" class="chip-btn" style="padding:3px 9px;font-size:11.5px" data-pin-tier="${esc(row.run.model)}" data-pin-base="${esc(grp.base)}">单独查看</button></td>
+                  </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+        ${renderTierDimCardsHTML(activeEffort, activeRow.dims, activeRow.offDims)}
+        <div class="tier-overview-strip">
+          <span>运行概览（<b>${esc(activeEffort)}</b>）：</span>
+          <span>样本 <b>${activeRun.tested}</b> 题</span>
+          <span>已知 Token <b>${activeRun.known_tokens != null ? activeRun.known_tokens.toLocaleString() : "—"}</b></span>
+          <span>截断 <b>${activeRun.truncations}</b> / 异常 <b>${activeRun.anomalies}</b> / 失败 <b>${activeRun.failures}</b></span>
+          <span>测试结束 <b>${date(activeRun.ended_at).slice(5, 16)}</b></span>
+        </div>
+      `;
+    })
+    .join('<hr style="border:0;border-top:1px solid var(--border);margin:16px 0">');
+
+  return `<tr class="tier-drawer-row"><td colspan="11"><div class="tier-drawer-card">${blocks}</div></td></tr>`;
+}
+
+// --- Main Leaderboard (Station View) ---
 function renderLeaderboard(list) {
+  if ($("#board-subtitle")) {
+    $("#board-subtitle").textContent =
+      baseModel && !model
+        ? `当前按 ${baseModel} 各站最高分档位排名 · 点击「档位 ⌄」展开查看该站全部思考等级表现`
+        : "按本期最新完整实测排名 · 点击站点切换趋势，点击「+」加入多站对比";
+  }
+
   const q = boardSearch.trim().toLowerCase();
   const filtered = list.filter((r) => {
     if (boardFilter === "complete" && !r.complete) return false;
@@ -1111,16 +1675,17 @@ function renderLeaderboard(list) {
   );
 
   const ref = data.official
-    .filter((r) => r.edition === edition.value && model === r.model)
+    .filter((r) => r.edition === edition.value && model && model === r.model)
     .at(-1);
+  const isMergedBaseMode = Boolean(baseModel && !model);
 
   $("#board").innerHTML = `<table>
     <thead>
       <tr>
         <th>排名</th>
         <th>中转站</th>
-        <th>${model ? "得分" : "综合得分"}</th>
-        <th>${model ? "对照差值" : "模型覆盖"}</th>
+        <th>${model || isMergedBaseMode ? "得分" : "综合得分"}</th>
+        <th>${model ? "对照差值" : isMergedBaseMode ? "档位覆盖" : "模型覆盖"}</th>
         ${head}
         <th>对比</th>
       </tr>
@@ -1145,12 +1710,24 @@ function renderLeaderboard(list) {
                 const rank = r.complete
                   ? list.findIndex((x) => x.grade === r.grade) + 1
                   : null;
-                const o = reference(r.ended_at);
+                const o = model ? reference(r.ended_at) : null;
                 const diff = model && o ? r.grade - o.score : null;
                 const dims = stationDims(r);
                 const isBest = r.complete && bestGrade != null && r.grade === bestGrade;
                 const inCmp = compareIds.includes(r.station_id);
-                return `<tr data-id="${r.station_id}" class="${station === r.station_id ? "selected" : ""} ${inCmp ? "compared" : ""}">
+                const expandKey = `${r.station_id}|${baseModel || "_all"}`;
+                const hasMultiTiers =
+                  (r.tier_runs && r.tier_runs.length > 1) ||
+                  (r.multi_tier_groups && r.multi_tier_groups.length > 0);
+                const isExpanded = hasMultiTiers && expandedStationKeys.has(expandKey);
+                const totalTierCount = r.tier_runs
+                  ? r.tier_runs.length
+                  : (r.multi_tier_groups || []).reduce((a, g) => a + g.runs.length, 0);
+                const pillLabel = r.tier_runs
+                  ? `${r.best_effort} · ${r.tier_runs.length} 档`
+                  : `多档明细 · ${totalTierCount} 档`;
+
+                return `<tr data-id="${r.station_id}" class="${station === r.station_id ? "selected" : ""} ${inCmp ? "compared" : ""} ${isExpanded ? "is-expanded" : ""}">
                   <td><span class="rank-num ${rank && rank <= 3 ? "top" : ""}">${rank ? String(rank).padStart(2, "0") : "—"}</span></td>
                   <td>
                     <div class="station-cell">
@@ -1158,6 +1735,11 @@ function renderLeaderboard(list) {
                       <div>
                         <button class="station-name-btn">${esc(r.name)}</button>
                         <small>${esc(r.canonical_base_url)}</small>
+                        ${
+                          hasMultiTiers
+                            ? `<div><span class="tier-expand-pill ${isExpanded ? "open" : ""}" role="button" tabindex="0" data-expand-station="${esc(expandKey)}" aria-expanded="${isExpanded}">${esc(pillLabel)} <span class="tier-chev">${isExpanded ? "⌃" : "⌄"}</span></span></div>`
+                            : ""
+                        }
                       </div>
                     </div>
                   </td>
@@ -1171,10 +1753,10 @@ function renderLeaderboard(list) {
                       }
                     </div>
                   </td>
-                  <td class="${diff == null ? "" : diff >= 0 ? "delta-pos" : "delta-neg"}">${model ? (diff != null ? delta(diff) : "—") : `${r.coverage} / ${models.length}`}</td>
+                  <td class="${diff == null ? "" : diff >= 0 ? "delta-pos" : "delta-neg"}">${model ? (diff != null ? delta(diff) : "—") : isMergedBaseMode ? `${r.coverage} 档` : `${r.coverage} / ${models.length}`}</td>
                   ${metrics(r)}
                   <td><span class="cmp-toggle ${inCmp ? "active" : ""}" role="button" tabindex="0" data-cmp="${r.station_id}" title="加入/移出多站对比">${inCmp ? "✓" : "+"}</span></td>
-                </tr>`;
+                </tr>${isExpanded ? renderStationTierDrawerHTML(r, expandKey) : ""}`;
               })
               .join("")
           : `<tr><td colspan="11" class="empty">没有符合筛选条件的中转站</td></tr>`
@@ -1201,13 +1783,58 @@ function renderLeaderboard(list) {
   });
 
   $("#board").onclick = (e) => {
+    const expBtn = e.target.closest("[data-expand-station]");
+    if (expBtn) {
+      e.stopPropagation();
+      const k = expBtn.dataset.expandStation;
+      if (expandedStationKeys.has(k)) expandedStationKeys.delete(k);
+      else expandedStationKeys.add(k);
+      renderLeaderboard(rankedList);
+      return;
+    }
+    const collapseBtn = e.target.closest("[data-collapse-station]");
+    if (collapseBtn) {
+      e.stopPropagation();
+      expandedStationKeys.delete(collapseBtn.dataset.collapseStation);
+      renderLeaderboard(rankedList);
+      return;
+    }
+    const pinBtn = e.target.closest("[data-pin-tier]");
+    if (pinBtn) {
+      e.stopPropagation();
+      baseModel = pinBtn.dataset.pinBase;
+      model = pinBtn.dataset.pinTier;
+      focus = model;
+      dialIndex = 0;
+      render();
+      return;
+    }
+    const jumpBtn = e.target.closest("[data-jump-tier-model]");
+    if (jumpBtn) {
+      e.stopPropagation();
+      station = Number(jumpBtn.dataset.jumpTierStation);
+      focus = jumpBtn.dataset.jumpTierModel;
+      chart();
+      $("#chart").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+    const drawerRow = e.target.closest("[data-select-drawer-tier]");
+    if (drawerRow) {
+      e.stopPropagation();
+      activeDrawerTierByKey.set(
+        drawerRow.dataset.selectDrawerTier,
+        drawerRow.dataset.tierModel,
+      );
+      renderLeaderboard(rankedList);
+      return;
+    }
     const cmp = e.target.closest("[data-cmp]");
     if (cmp) {
       e.stopPropagation();
       toggleCompare(Number(cmp.dataset.cmp));
       return;
     }
-    const tr = e.target.closest("[data-id]");
+    const tr = e.target.closest("tr[data-id]");
     if (tr) {
       station = +tr.dataset.id;
       const idx = rankedList.findIndex((r) => r.station_id === station);
@@ -1217,6 +1844,229 @@ function renderLeaderboard(list) {
     }
   };
 }
+
+// --- ModelDial-Style Model Intelligence & Effort-Tier Leaderboard View ---
+function renderModelTierDrawerHTML(grp) {
+  const grpKey = `model|${grp.base}`;
+  const activeKey = activeDrawerTierByKey.get(grpKey) || grp.best.modelKey;
+  const activeTier = grp.tiers.find((t) => t.modelKey === activeKey) || grp.best;
+
+  const maxGrade = Math.max(...grp.tiers.map((t) => t.grade));
+  const axisBest = {};
+  for (const ax of EVAL_RADAR_AXES) {
+    const vals = grp.tiers.map((t) => t.dims[ax.key]).filter((v) => v != null);
+    axisBest[ax.key] = vals.length ? Math.max(...vals) : null;
+  }
+
+  return `<tr class="tier-drawer-row"><td colspan="11">
+    <div class="tier-drawer-card">
+      <div class="tier-drawer-head">
+        <div>
+          <h3 class="tier-drawer-title">${esc(grp.base)} · 思考档位</h3>
+          <p class="tier-drawer-sub">${esc(activeTier.effort)} · 综合分 ${score(activeTier.grade)}${activeTier.officialScore != null ? ` · 官方基准 ${score(activeTier.officialScore)}` : ""} · 覆盖 ${activeTier.stationCount} 家中转站</p>
+        </div>
+        <div class="tier-drawer-actions">
+          <button type="button" class="chip-btn" data-model-to-stations="${esc(grp.base)}" data-model-tier="${esc(activeTier.modelKey)}">查看中转站排名 →</button>
+          <button type="button" class="chip-btn" data-collapse-model="${esc(grp.base)}">收起</button>
+        </div>
+      </div>
+
+      <div class="tier-table-shell">
+        <table class="tier-table-grid">
+          <thead>
+            <tr>
+              <th>实测档位</th>
+              <th>综合分</th>
+              <th>官方基准</th>
+              ${EVAL_RADAR_AXES.map((ax) => `<th>${esc(ax.label)}</th>`).join("")}
+              <th>均题 Token</th>
+              <th>异常率</th>
+              <th>对比</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${grp.tiers
+              .map((t) => {
+                const isShown = t.modelKey === grp.best.modelKey;
+                const isActive = t.modelKey === activeTier.modelKey;
+                const inCmp = compareTierKeys.includes(t.modelKey);
+                return `<tr class="tier-child-row ${isActive ? "is-active" : ""}" data-select-model-tier="${esc(grpKey)}" data-tier-key="${esc(t.modelKey)}">
+                  <td>
+                    <span class="tier-name-cell">
+                      <span class="tier-name-label">${esc(t.effort)}</span>
+                      ${isShown ? `<span class="tier-shown-badge">榜单展示</span>` : ""}
+                    </span>
+                  </td>
+                  <td><span class="tier-score-main ${t.grade === maxGrade ? "tier-best" : ""}">${score(t.grade)}</span></td>
+                  <td>${t.officialScore != null ? `<span style="color:var(--amber);font-weight:600">${score(t.officialScore)}</span>` : "—"}</td>
+                  ${EVAL_RADAR_AXES.map((ax) => {
+                    const v = t.dims[ax.key];
+                    const best = v != null && axisBest[ax.key] != null && v === axisBest[ax.key];
+                    return `<td class="${best ? "tier-best" : ""}">${v != null ? v.toFixed(1) : "—"}</td>`;
+                  }).join("")}
+                  <td>${t.avgTokens != null ? t.avgTokens.toLocaleString() : "—"}</td>
+                  <td class="${t.issueRate >= 0.08 ? "rate-bad" : t.issueRate >= 0.03 ? "rate-warn" : ""}">${pct(t.issueRate)}</td>
+                  <td><span class="cmp-toggle ${inCmp ? "active" : ""}" role="button" tabindex="0" data-cmp-tier="${esc(t.modelKey)}" title="加入/移出同模型或跨模型档位对比">${inCmp ? "✓" : "+"}</span></td>
+                </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+
+      ${renderTierDimCardsHTML(activeTier.effort, activeTier.dims, activeTier.officialDims)}
+
+      <div class="tier-overview-strip">
+        <span>运行概览（<b>${esc(activeTier.effort)}</b>）：</span>
+        <span>实测站点 <b>${activeTier.stationCount}</b> 家</span>
+        <span>总请求 <b>${activeTier.totalReq.toLocaleString()}</b> 次</span>
+        <span>截断 <b>${pct(activeTier.truncRate)}</b> · 异常 <b>${pct(activeTier.anomRate)}</b> · 失败 <b>${pct(activeTier.failRate)}</b></span>
+        ${activeTier.topStation ? `<span>最优站点 <b>${esc(activeTier.topStation.name)} (${score(activeTier.topStation.grade)})</b></span>` : ""}
+      </div>
+    </div>
+  </td></tr>`;
+}
+
+function renderModelLeaderboard(list) {
+  if ($("#board-subtitle")) {
+    $("#board-subtitle").textContent =
+      "各模型默认以本项最高分智能档位参与排名 · 点击模型名或「档位 ⌄」展开同一模型的全部思考等级，点击「+」支持同模型多档或跨模型对比";
+  }
+
+  const q = boardSearch.trim().toLowerCase();
+  const filtered = list.filter((g) => {
+    if (!q) return true;
+    return (
+      g.base.toLowerCase().includes(q) ||
+      g.tiers.some((t) => t.effort.toLowerCase().includes(q))
+    );
+  });
+
+  const bestOverall = filtered.length
+    ? Math.max(...filtered.map((g) => g.best.grade))
+    : null;
+  const subAxisLeader = {};
+  for (const ax of EVAL_RADAR_AXES) {
+    const vals = filtered.map((g) => g.best.dims[ax.key]).filter((v) => v != null);
+    subAxisLeader[ax.key] = vals.length ? Math.max(...vals) : null;
+  }
+
+  $("#board").innerHTML = `<table>
+    <thead>
+      <tr>
+        <th>排名</th>
+        <th>模型 / 思考档位</th>
+        <th>综合分</th>
+        ${EVAL_RADAR_AXES.map((ax) => `<th>${esc(ax.label)}</th>`).join("")}
+        <th>均题 Token</th>
+        <th>异常率</th>
+        <th>对比</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${
+        filtered.length
+          ? filtered
+              .map((g, idx) => {
+                const best = g.best;
+                const isExp = expandedModelGroups.has(g.base);
+                const inCmp = compareTierKeys.includes(best.modelKey);
+                const multiCount = g.tiers.length;
+                const pillText =
+                  multiCount > 1 ? `${best.effort} · ${multiCount} 档` : best.effort;
+
+                return `<tr class="model-parent-row ${isExp ? "is-expanded" : ""} ${inCmp ? "compared" : ""}" data-model-base="${esc(g.base)}">
+                  <td><span class="rank-num ${idx < 3 ? "top" : ""}">${String(idx + 1).padStart(2, "0")}</span></td>
+                  <td>
+                    <div class="station-cell">
+                      <span class="st-avatar">${esc(g.base.slice(0, 1))}</span>
+                      <div>
+                        <button type="button" class="station-name-btn" data-expand-model="${esc(g.base)}" aria-expanded="${isExp}">${esc(g.base)}</button>
+                        <div>
+                          <span class="tier-expand-pill ${isExp ? "open" : ""}" role="button" tabindex="0" data-expand-model="${esc(g.base)}" aria-expanded="${isExp}">${esc(pillText)} <span class="tier-chev">${isExp ? "⌃" : "⌄"}</span></span>
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                  <td>
+                    <span class="score-big ${bestOverall != null && best.grade === bestOverall ? "best-val" : ""}">${score(best.grade)}${bestOverall != null && best.grade === bestOverall ? '<i class="best-dot"></i>' : ""}</span>
+                  </td>
+                  ${EVAL_RADAR_AXES.map((ax) => {
+                    const v = best.dims[ax.key];
+                    const isLead = v != null && subAxisLeader[ax.key] != null && v === subAxisLeader[ax.key];
+                    return `<td>
+                      <div class="axis-mini-cell">
+                        <span class="axis-mini-val ${isLead ? "tier-best" : ""}">${v != null ? v.toFixed(1) : "—"}${isLead ? '<i class="best-dot"></i>' : ""}</span>
+                        ${v != null ? `<span class="axis-mini-bar"><i style="width:${Math.max(4, Math.min(100, v))}%"></i></span>` : ""}
+                      </div>
+                    </td>`;
+                  }).join("")}
+                  <td>${best.avgTokens != null ? best.avgTokens.toLocaleString() : "—"}</td>
+                  <td class="${best.issueRate >= 0.08 ? "rate-bad" : best.issueRate >= 0.03 ? "rate-warn" : ""}">${pct(best.issueRate)}</td>
+                  <td><span class="cmp-toggle ${inCmp ? "active" : ""}" role="button" tabindex="0" data-cmp-tier="${esc(best.modelKey)}" title="加入/移出档位对比">${inCmp ? "✓" : "+"}</span></td>
+                </tr>${isExp ? renderModelTierDrawerHTML(g) : ""}`;
+              })
+              .join("")
+          : `<tr><td colspan="11" class="empty">当前批次暂无模型评测数据</td></tr>`
+      }
+    </tbody>
+  </table>`;
+  $("#board-pager").innerHTML = "";
+
+  $("#board").onclick = (e) => {
+    const cmpTier = e.target.closest("[data-cmp-tier]");
+    if (cmpTier) {
+      e.stopPropagation();
+      toggleCompareTier(cmpTier.dataset.cmpTier);
+      return;
+    }
+    const exp = e.target.closest("[data-expand-model]");
+    if (exp) {
+      e.stopPropagation();
+      const b = exp.dataset.expandModel;
+      if (expandedModelGroups.has(b)) expandedModelGroups.delete(b);
+      else expandedModelGroups.add(b);
+      syncUrlTierParams();
+      renderModelLeaderboard(modelBoardList);
+      return;
+    }
+    const collapse = e.target.closest("[data-collapse-model]");
+    if (collapse) {
+      e.stopPropagation();
+      expandedModelGroups.delete(collapse.dataset.collapseModel);
+      syncUrlTierParams();
+      renderModelLeaderboard(modelBoardList);
+      return;
+    }
+    const toSt = e.target.closest("[data-model-to-stations]");
+    if (toSt) {
+      e.stopPropagation();
+      boardView = "stations";
+      baseModel = toSt.dataset.modelToStations;
+      model = toSt.dataset.modelTier;
+      focus = model;
+      render();
+      return;
+    }
+    const tierRow = e.target.closest("[data-select-model-tier]");
+    if (tierRow) {
+      e.stopPropagation();
+      activeDrawerTierByKey.set(
+        tierRow.dataset.selectModelTier,
+        tierRow.dataset.tierKey,
+      );
+      renderModelLeaderboard(modelBoardList);
+    }
+  };
+}
+
+$("#board-view-mode").onclick = (e) => {
+  const btn = e.target.closest("[data-bview]");
+  if (!btn) return;
+  boardView = btn.dataset.bview;
+  boardPage = 1;
+  render();
+};
 
 $("#explain-toggle").onclick = () => {
   const box = $("#explain-panel");
@@ -1237,10 +2087,11 @@ $("#board-filter").onclick = (e) => {
 $("#board-search").oninput = (e) => {
   boardSearch = e.target.value;
   boardPage = 1;
-  renderLeaderboard(rankedList);
+  if (boardView === "models") renderModelLeaderboard(modelBoardList);
+  else renderLeaderboard(rankedList);
 };
 
-// --- Multi-Station Comparison Dock & Modal ---
+// --- Multi-Station & Multi-Tier Comparison Dock & Modals ---
 function toggleCompare(id) {
   if (compareIds.includes(id)) {
     compareIds = compareIds.filter((x) => x !== id);
@@ -1253,8 +2104,60 @@ function toggleCompare(id) {
   renderCompareDock();
 }
 
+function toggleCompareTier(tierKey) {
+  if (compareTierKeys.includes(tierKey)) {
+    compareTierKeys = compareTierKeys.filter((x) => x !== tierKey);
+  } else {
+    if (compareTierKeys.length >= 4) compareTierKeys.shift();
+    compareTierKeys.push(tierKey);
+  }
+  syncUrlTierParams();
+  if (boardView === "models") renderModelLeaderboard(modelBoardList);
+  renderCompareDock();
+}
+
+function findTierEntry(tierKey) {
+  for (const g of modelBoardList) {
+    const found = g.tiers.find((t) => t.modelKey === tierKey);
+    if (found) return found;
+  }
+  return null;
+}
+
 function renderCompareDock() {
   const dock = $("#compare-dock");
+  if (boardView === "models" && compareTierKeys.length) {
+    const validTiers = compareTierKeys.map(findTierEntry).filter(Boolean);
+    if (!validTiers.length) {
+      dock.classList.add("hidden");
+      return;
+    }
+    dock.classList.remove("hidden");
+    dock.innerHTML =
+      validTiers
+        .map(
+          (t) =>
+            `<span class="dock-chip">${esc(t.base)} · ${esc(t.effort)}<button type="button" data-rm-tier="${esc(t.modelKey)}" aria-label="移除">×</button></span>`,
+        )
+        .join("") +
+      `<span class="sub" style="margin:0 4px">${validTiers.length} / 4</span>
+       <button type="button" class="chip-btn" id="dock-clear-tiers">清空</button>
+       <button type="button" class="cta-sm" id="dock-open-tiers">对比档位 →</button>`;
+
+    dock.onclick = (e) => {
+      const rm = e.target.closest("[data-rm-tier]");
+      if (rm) return toggleCompareTier(rm.dataset.rmTier);
+      if (e.target.id === "dock-clear-tiers") {
+        compareTierKeys = [];
+        syncUrlTierParams();
+        renderModelLeaderboard(modelBoardList);
+        renderCompareDock();
+      }
+      if (e.target.id === "dock-open-tiers") openTierCompareModal();
+    };
+    return;
+  }
+
   const valid = compareIds
     .map((id) => rankedList.find((r) => r.station_id === id))
     .filter(Boolean);
@@ -1285,6 +2188,129 @@ function renderCompareDock() {
     }
     if (e.target.id === "dock-open") openCompareModal();
   };
+}
+
+function buildMultiTierRadarSVG(entries) {
+  const cx = 210,
+    cy = 152,
+    R = 104;
+  const axes = EVAL_RADAR_AXES;
+  const pt = (i, ratio) => polar(cx, cy, R * ratio, (360 / axes.length) * i);
+  const rings = [1, 0.75, 0.5, 0.25]
+    .map(
+      (ratio, idx) =>
+        `<polygon points="${axes.map((_, i) => pt(i, ratio).map((v) => v.toFixed(1)).join(",")).join(" ")}" fill="${idx === 0 ? "rgba(148,163,184,0.035)" : "none"}" stroke="var(--chart-grid)" stroke-width="1" />`,
+    )
+    .join("");
+  const spokes = axes
+    .map((_, i) => {
+      const [x2, y2] = pt(i, 1);
+      return `<line x1="${cx}" y1="${cy}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="var(--chart-grid)" stroke-width="1" />`;
+    })
+    .join("");
+  const polys = entries
+    .map((t, idx) => {
+      const col = CMP_COLORS[idx % CMP_COLORS.length];
+      const vals = axes.map((ax) => t.dims[ax.key]);
+      if (!vals.some((v) => v != null)) return "";
+      const pts = vals
+        .map((v, i) => pt(i, Math.max(0, Math.min(100, v ?? 0)) / 100).map((n) => n.toFixed(1)).join(","))
+        .join(" ");
+      return `<polygon points="${pts}" fill="${col}22" stroke="${col}" stroke-width="2.2" stroke-linejoin="round" />`;
+    })
+    .join("");
+  const offsets = [
+    [0, -18, "middle"],
+    [14, 0, "start"],
+    [10, 18, "middle"],
+    [-10, 18, "middle"],
+    [-14, 0, "end"],
+  ];
+  const labels = axes
+    .map((ax, i) => {
+      const [vx, vy] = pt(i, 1);
+      const [dx, dy, anchor] = offsets[i];
+      return `<text x="${(vx + dx).toFixed(1)}" y="${(vy + dy).toFixed(1)}" text-anchor="${anchor}" fill="var(--text)" font-size="12" font-weight="600">${esc(ax.label)}</text>`;
+    })
+    .join("");
+  return `<svg class="radar-svg" viewBox="0 0 420 296" aria-label="多档位五维智能度叠加雷达图">${rings}${spokes}${polys}${labels}</svg>`;
+}
+
+function openTierCompareModal() {
+  let chosen = compareTierKeys.map(findTierEntry).filter(Boolean);
+  if (chosen.length < 2) {
+    const firstMulti = modelBoardList.find((g) => g.tiers.length >= 2);
+    chosen = firstMulti
+      ? firstMulti.tiers.slice(0, 4)
+      : modelBoardList.map((g) => g.best).slice(0, 3);
+  }
+  if (!chosen.length) {
+    show(`<h2>模型与档位横向对比</h2><p class="empty">当前批次暂无可对比的模型档位数据。</p>`);
+    return;
+  }
+
+  const maxTok = Math.max(1, ...chosen.map((t) => t.avgTokens || 0));
+  const blocks = [
+    {
+      title: "综合智能得分",
+      rows: chosen.map((t) => ({
+        name: `${t.base} · ${t.effort}`,
+        val: t.grade,
+        max: 100,
+        text: score(t.grade),
+      })),
+    },
+    ...EVAL_RADAR_AXES.map((ax) => ({
+      title: `${ax.label} (${ax.tag})`,
+      rows: chosen.map((t) => ({
+        name: `${t.base} · ${t.effort}`,
+        val: t.dims[ax.key] ?? 0,
+        max: 100,
+        text: t.dims[ax.key] != null ? t.dims[ax.key].toFixed(1) : "—",
+      })),
+    })),
+    {
+      title: "均题 Token 消耗（思考深度）",
+      rows: chosen.map((t) => ({
+        name: `${t.base} · ${t.effort}`,
+        val: t.avgTokens || 0,
+        max: maxTok,
+        text: t.avgTokens != null ? t.avgTokens.toLocaleString() : "—",
+      })),
+    },
+  ];
+
+  show(`
+    <h2>模型与智能档位对比 · ${esc(edition.value)}</h2>
+    <p class="sub">支持对比同一模型的不同思考档位（如 low vs high vs xhigh）以及跨模型档位表现。</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
+      ${chosen
+        .map(
+          (t, i) =>
+            `<span class="pill-sm info" style="border-color:${CMP_COLORS[i % CMP_COLORS.length]};color:${CMP_COLORS[i % CMP_COLORS.length]}">● ${esc(t.base)} · ${esc(t.effort)} (${score(t.grade)})</span>`,
+        )
+        .join("")}
+    </div>
+    ${buildMultiTierRadarSVG(chosen)}
+    <div class="cmp-bars">
+      ${blocks
+        .map(
+          (blk) => `<div class="cmp-metric-block">
+            <b>${esc(blk.title)}</b>
+            ${blk.rows
+              .map(
+                (row, i) => `<div class="cmp-row">
+                  <span>${esc(row.name)}</span>
+                  <div class="cmp-track"><div class="cmp-fill" style="width:${Math.max(2, Math.min(100, (row.val / row.max) * 100))}%;background:${CMP_COLORS[i % CMP_COLORS.length]}"></div></div>
+                  <b style="text-align:right">${esc(row.text)}</b>
+                </div>`,
+              )
+              .join("")}
+          </div>`,
+        )
+        .join("")}
+    </div>
+  `);
 }
 
 function openCompareModal() {
@@ -1366,8 +2392,10 @@ function openCompareModal() {
   `);
 }
 
-$("#open-compare-nav").onclick = openCompareModal;
-$("#open-compare-table").onclick = openCompareModal;
+$("#open-compare-nav").onclick = () =>
+  boardView === "models" ? openTierCompareModal() : openCompareModal();
+$("#open-compare-table").onclick = () =>
+  boardView === "models" ? openTierCompareModal() : openCompareModal();
 
 // --- Historical Trend Chart (#chart, preserving <circle> contract for smoke.js) ---
 function refs() {
@@ -1831,11 +2859,31 @@ $("#auth-btn").onclick = () =>
 // =========================================================================
 // Frontend Self-Test (Browser-Direct Execution, Strict Zero Key Retention)
 // =========================================================================
+function isLocalOrIpHost(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return false;
+  if (h === "localhost" || h.endsWith(".localhost") || h === "::1" || h === "0.0.0.0") {
+    return true;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return true;
+  if (h.includes(":")) return true; // IPv6 literal
+  return false;
+}
+
+function isInsecureHttpDomain(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    return u.protocol === "http:" && !isLocalOrIpHost(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function normalizeBaseUrl(raw) {
   const s = String(raw || "").trim().replace(/\/+$/, "");
   const u = new URL(s);
-  if (u.protocol !== "https:" && u.hostname !== "127.0.0.1" && u.hostname !== "localhost")
-    throw Error("请输入规范的 HTTPS 中转站基础地址");
+  if (u.protocol !== "https:" && u.protocol !== "http:")
+    throw Error("请输入规范的 HTTP 或 HTTPS 基础地址");
   if (u.username || u.password) throw Error("地址不得包含认证信息");
   return u.href.replace(/\/+$/, "");
 }
@@ -1857,24 +2905,32 @@ function classifyClientError(err, status) {
   return "network";
 }
 
-function buildProtocolBody({ protocol, modelName, messages, maxTokens, stream }) {
+function buildProtocolBody({ protocol, modelName, messages, maxTokens, stream, bodyPatch }) {
+  const patch = bodyPatch && typeof bodyPatch === "object" ? bodyPatch : {};
   if (protocol === "anthropic") {
-    return { model: modelName, max_tokens: maxTokens, stream, messages };
+    return { model: modelName, max_tokens: maxTokens, stream, ...patch, messages };
   }
   if (protocol === "responses") {
     return {
       model: modelName,
       max_output_tokens: maxTokens,
       stream,
+      ...patch,
       input: messages.length === 1 ? messages[0].content : messages,
     };
   }
+  const hasEffortPatch = Object.keys(patch).length > 0;
+  const family = detectModelFamily(modelName);
+  const omitTemp =
+    hasEffortPatch &&
+    ["openai_legacy_o", "openai_modern", "claude_adaptive", "claude_legacy"].includes(family);
   return {
     model: modelName,
     max_tokens: maxTokens,
-    temperature: 0,
+    ...(omitTemp ? {} : { temperature: 0 }),
     stream,
     ...(stream ? { stream_options: { include_usage: true } } : {}),
+    ...patch,
     messages,
   };
 }
@@ -1895,7 +2951,18 @@ function extractNonStreamReply(json, protocol) {
   return json.choices?.[0]?.message?.content || "";
 }
 
-async function runBlindQuestion({ baseUrl, protocol, modelName, apiKey, question, maxTokens, timeoutSec, stream, signal }) {
+async function runBlindQuestion({
+  baseUrl,
+  protocol,
+  modelName,
+  bodyPatch,
+  apiKey,
+  question,
+  maxTokens,
+  timeoutSec,
+  stream,
+  signal,
+}) {
   const url = buildSelfTestEndpoint(baseUrl, protocol);
   const t0 = performance.now();
   const timerCtrl = new AbortController();
@@ -1917,7 +2984,7 @@ async function runBlindQuestion({ baseUrl, protocol, modelName, apiKey, question
   try {
     const history = [];
     if (isMultiTurn) {
-      // Execute intermediate setup turns sequentially so relay sees real multi-turn conversation
+      // Execute intermediate setup turns sequentially without heavy reasoning budget
       for (let ti = 0; ti < question.turns.length - 1; ti++) {
         const turnMsg = { role: "user", content: question.turns[ti] };
         const turnBody = buildProtocolBody({
@@ -1935,10 +3002,13 @@ async function runBlindQuestion({ baseUrl, protocol, modelName, apiKey, question
         });
         status = turnRes.status;
         if (!turnRes.ok) {
+          const errText = await turnRes.text().catch(() => "");
           return {
             sample_id: question.sample_id,
             dataset: question.dataset,
             error: status === 429 ? "rate_limit" : "http",
+            http_status: status,
+            error_detail: errText.slice(0, 240),
             latency_ms: Math.round(performance.now() - t0),
           };
         }
@@ -1958,6 +3028,7 @@ async function runBlindQuestion({ baseUrl, protocol, modelName, apiKey, question
       messages: finalMessages,
       maxTokens,
       stream,
+      bodyPatch,
     });
     const tFinal = performance.now();
     const res = await fetch(url, {
@@ -1968,10 +3039,13 @@ async function runBlindQuestion({ baseUrl, protocol, modelName, apiKey, question
     });
     status = res.status;
     if (!res.ok) {
+      const errText = await res.text().catch(() => "");
       return {
         sample_id: question.sample_id,
         dataset: question.dataset,
         error: status === 429 ? "rate_limit" : "http",
+        http_status: status,
+        error_detail: errText.slice(0, 240),
         latency_ms: Math.round(performance.now() - tFinal),
       };
     }
@@ -2120,6 +3194,42 @@ async function runBlindQuestion({ baseUrl, protocol, modelName, apiKey, question
   }
 }
 
+function askInlineConfirm(container, { title, bodyHtml, choices }) {
+  return new Promise((resolve) => {
+    container.classList.remove("hidden");
+    const card = document.createElement("div");
+    card.className = "effort-confirm-card";
+    card.innerHTML = `
+      <h3>${esc(title)}</h3>
+      <div>${bodyHtml}</div>
+      <div class="effort-confirm-actions">
+        ${choices
+          .map(
+            (c) =>
+              `<button type="button" class="${c.primary ? "dark" : "chip-btn"}" data-confirm-val="${esc(c.value)}"${c.danger ? ' style="color:var(--red)"' : ""}>${esc(c.label)}</button>`,
+          )
+          .join("")}
+      </div>
+    `;
+    container.innerHTML = "";
+    container.appendChild(card);
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      modal.removeEventListener("close", onClose);
+      resolve(val);
+    };
+    const onClose = () => finish("cancel");
+    modal.addEventListener("close", onClose, { once: true });
+    card.onclick = (e) => {
+      const btn = e.target.closest("[data-confirm-val]");
+      if (!btn) return;
+      finish(btn.dataset.confirmVal);
+    };
+  });
+}
+
 function openSelfTest(presetStationId = null, opts = {}) {
   if (!currentUser) {
     openAuthModal(
@@ -2151,6 +3261,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
   const initMaxTokens = initPreset?.max_tokens || 2048;
   const initTimeout = initPreset?.timeout || 45;
   const initStream = initPreset ? initPreset.stream : true;
+  const initEfforts = initPreset ? normalizeEfforts(initPreset.efforts) : [];
   const initPublishOfficial = initPreset ? initPreset.publish_official : true;
   const quotaExhausted = !isAdminUser && currentUser.daily_remaining <= 0;
 
@@ -2202,12 +3313,13 @@ function openSelfTest(presetStationId = null, opts = {}) {
           <input name="station_name" id="st-station-name" required maxlength="120" value="${esc(initStationName)}" placeholder="${officialMode ? "例如：OpenAI 官方 API / DeepSeek 官方直连" : "例如：自测中转站 A"}" />
         </label>
         <label>
-          <span id="st-url-label">${officialMode ? "官方 API Base URL（HTTPS 基础地址）*" : "中转站 Base URL（HTTPS 基础地址）*"}</span>
-          <input name="base_url" id="st-base-url" type="url" required value="${esc(initBaseUrl)}" placeholder="${officialMode ? "https://api.openai.com/v1" : "https://api.example.com/v1"}" />
+          <span id="st-url-label">${officialMode ? "官方 API Base URL（支持 HTTPS，本地可用 HTTP）*" : "中转站 Base URL（支持 HTTPS，本地可用 HTTP）*"}</span>
+          <input name="base_url" id="st-base-url" type="url" required value="${esc(initBaseUrl)}" placeholder="${officialMode ? "https://api.openai.com/v1 或 http://127.0.0.1:8317/v1" : "https://api.example.com/v1 或 http://127.0.0.1:8317/v1"}" />
+          <small id="st-http-warn" class="hidden" style="color:var(--amber);margin-top:4px;display:block"></small>
         </label>
         <label>
           <span>接口协议</span>
-          <select name="protocol">
+          <select name="protocol" id="st-protocol">
             <option value="chat" ${initProtocol === "chat" ? "selected" : ""}>OpenAI Chat Completions (/chat/completions)</option>
             <option value="responses" ${initProtocol === "responses" ? "selected" : ""}>OpenAI Responses (/responses)</option>
             <option value="anthropic" ${initProtocol === "anthropic" ? "selected" : ""}>Anthropic Messages (/messages)</option>
@@ -2215,11 +3327,12 @@ function openSelfTest(presetStationId = null, opts = {}) {
         </label>
         <label>
           <span>请求模型名 *</span>
-          <input name="requested_model" required maxlength="120" list="st-model-list" value="${esc(initReqModel)}" placeholder="例如 gpt-4o-mini / claude-sonnet-4-5" />
+          <input name="requested_model" id="st-req-model" required maxlength="120" list="st-model-list" value="${esc(initReqModel)}" placeholder="例如 gpt-4o-mini / claude-sonnet-4-5" />
+          <select id="st-model-pick" class="hidden" style="margin-top:6px;font-size:12px" aria-label="从站点模型列表快速选择"></select>
         </label>
         <label>
-          <span>API Key（仅浏览器内存直连使用，绝不发往后端，不存入 Cookie）*</span>
-          <input name="api_key" type="password" required autocomplete="off" spellcheck="false" placeholder="sk-..." />
+          <span>API Key（填完自动拉取模型列表；仅内存直连，绝不存 Cookie）*</span>
+          <input name="api_key" id="st-api-key" type="password" required autocomplete="off" spellcheck="false" placeholder="sk-...（填完自动拉取模型列表）" />
         </label>
         <label>
           <span>归属测试批次</span>
@@ -2229,14 +3342,28 @@ function openSelfTest(presetStationId = null, opts = {}) {
           <span>总抽题数（10–50 题，5维度均衡）/ max_tokens / 超时(s)</span>
           <div class="bar" style="gap:6px">
             <input name="count" type="number" min="10" max="50" value="${initCount}" style="width:31%" title="本次自测总题数（10–50 题，后端在全部 5 个 EvalScope 维度均衡抽取）" />
-            <input name="max_tokens" type="number" min="32" max="16384" value="${initMaxTokens}" style="width:33%" title="max_tokens" />
-            <input name="timeout" type="number" min="5" max="120" value="${initTimeout}" style="width:31%" title="超时秒数" />
+            <input name="max_tokens" type="number" min="32" max="32768" value="${initMaxTokens}" style="width:33%" title="基础 max_tokens（高思考档位会自动抬高下限）" />
+            <input name="timeout" type="number" min="5" max="180" value="${initTimeout}" style="width:31%" title="单题超时秒数" />
           </div>
         </label>
       </div>
       <datalist id="st-model-list">
         ${models.map((m) => `<option value="${esc(m)}"></option>`).join("")}
       </datalist>
+      <div class="effort-section">
+        <div class="bar" style="gap:8px;flex-wrap:wrap">
+          <span style="font-size:13px;font-weight:600">推理 / 思考档位（可选，多选将复用同一套题对比；全部不勾 = 默认无分级兜底）</span>
+          <span class="push"></span>
+          <span id="st-model-cache-status" class="sub" style="font-size:11.5px"></span>
+          <button type="button" class="chip-btn" id="st-probe-models" title="直连站点 /models 拉取最新模型列表并缓存到本机 Cookie（不含 API Key）">拉取模型列表</button>
+        </div>
+        <div class="effort-pills" id="st-effort-pills">
+          ${EFFORT_TIERS.map(
+            (t) => `<label class="effort-pill"><input type="checkbox" name="effort" value="${t}" ${initEfforts.includes(t) ? "checked" : ""} /><span>${t}</span></label>`,
+          ).join("")}
+        </div>
+        <div class="effort-preview-box" id="st-effort-preview"></div>
+      </div>
       <div class="sub">
         抽题策略：单次抽取 <b>10–50</b> 题，由后端从全部 5 个 EvalScope 维度（GSM8K / MMLU / C-Eval / ARC / IFEval，公开 ${bankInfo.total} 题${bankInfo.private_count ? ` + 私有防作弊 ${bankInfo.private_count} 题` : ""}）按总题数自动均衡随机抽取，并隐蔽混入选项重排、动态出题与多轮拆分探针。
       </div>
@@ -2261,11 +3388,291 @@ function openSelfTest(presetStationId = null, opts = {}) {
   `);
 
   const f = $("#selftest-form");
+  let probedModels = [];
+  let cachedModelMeta = null;
+  let isFetchingModels = false;
+  let autoFetchedKeySig = "";
+  let autoFetchTimer = null;
+
+  const getSelectedEfforts = () =>
+    normalizeEfforts(
+      [...f.querySelectorAll('input[name="effort"]:checked')].map((el) => el.value),
+    );
+
+  const syncModelPickerUi = (sourceLabel = "") => {
+    const dl = $("#st-model-list");
+    const mp = $("#st-model-pick");
+    const statusEl = $("#st-model-cache-status");
+    const btn = $("#st-probe-models");
+    const curVal = String(f.elements.requested_model?.value || "").trim();
+
+    if (dl) {
+      const merged = [...new Set([...probedModels, ...models])];
+      dl.innerHTML = merged.map((m) => `<option value="${esc(m)}"></option>`).join("");
+    }
+    if (mp) {
+      if (probedModels.length) {
+        mp.classList.remove("hidden");
+        mp.innerHTML =
+          `<option value="">从已获取模型列表快速选择（${probedModels.length} 个）…</option>` +
+          probedModels
+            .map(
+              (m) =>
+                `<option value="${esc(m)}" ${m === curVal ? "selected" : ""}>${esc(m)}</option>`,
+            )
+            .join("");
+      } else {
+        mp.classList.add("hidden");
+        mp.innerHTML = "";
+      }
+    }
+    if (btn && !isFetchingModels) {
+      btn.textContent = probedModels.length ? "刷新模型列表" : "拉取模型列表";
+    }
+    if (statusEl) {
+      if (sourceLabel) {
+        statusEl.textContent = sourceLabel;
+      } else if (cachedModelMeta && probedModels.length) {
+        const hhmm = cachedModelMeta.fetched_at
+          ? date(cachedModelMeta.fetched_at).slice(11, 16)
+          : "";
+        statusEl.textContent = `Cookie 缓存 · ${probedModels.length}${cachedModelMeta.truncated ? "/" + cachedModelMeta.total : ""} 个模型${hhmm ? ` (${hhmm})` : ""}`;
+      } else {
+        statusEl.textContent = "填完 Key 后自动拉取并缓存到 Cookie";
+      }
+    }
+  };
+
+  const renderEffortPreview = () => {
+    const box = $("#st-effort-preview");
+    if (!box) return;
+    const baseModel = String(f.elements.requested_model?.value || "").trim() || "model";
+    const protocol = String(f.elements.protocol?.value || "chat");
+    const chosen = getSelectedEfforts();
+    const probeHint = probedModels.length
+      ? `<span class="pill-sm info">已载入站点 ${probedModels.length} 个模型${cachedModelMeta ? "（Cookie 缓存）" : ""}</span>`
+      : "";
+    if (!chosen.length) {
+      box.innerHTML = `<div class="effort-preview-row"><span class="pill-sm ok">默认无分级兜底</span><span>未勾选档位，将直接按基础模型 <code>${esc(baseModel)}</code> 发起标准评测，不附加思考档位参数。</span>${probeHint}</div>`;
+      return;
+    }
+    const plans = chosen.map((tier) =>
+      resolveEffortMapping({ baseModel, protocol, effort: tier, availableModels: probedModels }),
+    );
+    const hasUnsupported = plans.some((p) => !p.supported);
+    box.innerHTML = `
+      ${plans
+        .map(
+          (p) => `<div class="effort-preview-row">
+            <span class="pill-sm ${p.supported ? (p.mode === "model_suffix" ? "ok" : "info") : "warn"}">${esc(p.effort)}</span>
+            <span>${p.supported ? esc(p.note) : `⚠ ${esc(p.note)}`}</span>
+            ${p.supported ? `<span class="mono" style="color:var(--text-3)">max_tokens≥${p.minMaxTokens}</span>` : ""}
+          </div>`,
+        )
+        .join("")}
+      <div class="sub" style="margin-top:4px">
+        ${chosen.length > 1 ? `<b>同题多档对比</b>：本次仅抽取 1 套题，${chosen.length} 个档位将依次评测完全相同的题目。` : ""}
+        ${hasUnsupported ? `<span style="color:var(--amber)">存在该模型无原生支持的档位，点击开始后将请您确认是否改走默认兜底或跳过。</span>` : ""}
+        ${probeHint}
+      </div>
+    `;
+  };
+
+  const updateHttpDomainWarning = () => {
+    const warnEl = $("#st-http-warn");
+    if (!warnEl) return;
+    const raw = String(f.elements.base_url?.value || "").trim();
+    if (isInsecureHttpDomain(raw)) {
+      warnEl.classList.remove("hidden");
+      warnEl.textContent =
+        "⚠ 不安全提示：检测到公网域名使用明文 HTTP，API Key 传输存在泄露风险，建议改用 HTTPS（本地 IP / localhost 可直接放行）。";
+    } else {
+      warnEl.classList.add("hidden");
+      warnEl.textContent = "";
+    }
+  };
+
+  const hydrateModelsFromCookie = () => {
+    updateHttpDomainWarning();
+    const urlVal = String(f.elements.base_url?.value || "").trim();
+    const cached = loadModelCache(urlVal);
+    if (cached && cached.models.length) {
+      probedModels = cached.models;
+      cachedModelMeta = cached;
+      syncModelPickerUi();
+    } else {
+      probedModels = [];
+      cachedModelMeta = null;
+      syncModelPickerUi();
+    }
+    renderEffortPreview();
+    return Boolean(cached && cached.models.length);
+  };
+
+  const fetchModelsFromRelay = async ({ force = false, silent = false } = {}) => {
+    if (isFetchingModels) return;
+    if (!silent) msg.textContent = "";
+    const keyVal = String(f.elements.api_key?.value || "").trim();
+    if (!keyVal) {
+      if (!silent) {
+        msg.textContent = "请先填入 API Key，再拉取站点模型列表（仅浏览器内存直连，不存 Cookie）";
+      }
+      return;
+    }
+    let baseUrl;
+    try {
+      baseUrl = normalizeBaseUrl(f.elements.base_url?.value);
+    } catch (err) {
+      if (!silent) msg.textContent = err.message;
+      return;
+    }
+
+    if (isInsecureHttpDomain(baseUrl)) {
+      if (silent) {
+        syncModelPickerUi("⚠ 公网 HTTP 域名不安全，未自动发送 Key 拉取模型，建议改用 HTTPS");
+        return;
+      }
+      const httpDecision = await askInlineConfirm($("#st-live-box"), {
+        title: "安全提示：目标地址为明文 HTTP 域名",
+        bodyHtml: `
+          <p>当前填写的 <code>${esc(baseUrl)}</code> 是公网明文 HTTP 域名，拉取模型列表会明文发送你的 API Key，存在泄露风险${location.protocol === "https:" ? "（且当前 HTTPS 页面可能被浏览器混合内容策略拦截）" : ""}。</p>
+          <p>建议改用 HTTPS，或确认后继续：</p>
+        `,
+        choices: [
+          { label: "自动改为 HTTPS 并拉取", value: "switch_https", primary: true },
+          { label: "仍然使用 HTTP 继续", value: "proceed_http" },
+          { label: "取消", value: "cancel" },
+        ],
+      });
+      $("#st-live-box").classList.add("hidden");
+      $("#st-live-box").innerHTML = "";
+      if (httpDecision === "cancel") return;
+      if (httpDecision === "switch_https") {
+        baseUrl = baseUrl.replace(/^http:\/\//i, "https://");
+        $("#st-base-url").value = baseUrl;
+        updateHttpDomainWarning();
+      }
+    }
+
+    // When not forcing refresh, reuse Cookie cache immediately (e.g. copied preset re-run)
+    if (!force) {
+      const existing = loadModelCache(baseUrl);
+      if (existing && existing.models.length) {
+        probedModels = existing.models;
+        cachedModelMeta = existing;
+        syncModelPickerUi();
+        renderEffortPreview();
+        return;
+      }
+    }
+
+    const sig = `${baseUrl}|${keyVal.length}`;
+    if (!force && autoFetchedKeySig === sig) return;
+    autoFetchedKeySig = sig;
+
+    const btn = $("#st-probe-models");
+    const protocol = String(f.elements.protocol?.value || "chat");
+    isFetchingModels = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "拉取中…";
+    }
+    syncModelPickerUi("正在拉取站点 /models…");
+    try {
+      const doFetch = (hdrs) => fetch(`${baseUrl}/models`, { headers: hdrs });
+      let res =
+        protocol === "anthropic"
+          ? await doFetch({ "x-api-key": keyVal, "anthropic-version": "2023-06-01" })
+          : await doFetch({ Authorization: `Bearer ${keyVal}` });
+      if (!res.ok && protocol === "anthropic") {
+        res = await doFetch({ Authorization: `Bearer ${keyVal}` });
+      }
+      if (!res.ok) throw Error(`GET /models 返回 HTTP ${res.status}`);
+      const j = await res.json();
+      const ids = (Array.isArray(j?.data) ? j.data : Array.isArray(j) ? j : [])
+        .map((x) => (typeof x === "string" ? x : x?.id))
+        .filter(Boolean);
+      const uniqueIds = [...new Set(ids)].sort((a, b) => a.localeCompare(b));
+      if (!uniqueIds.length) throw Error("接口返回的模型列表为空");
+
+      const saved = saveModelCache(baseUrl, uniqueIds, f.elements.requested_model?.value || "");
+      probedModels = saved ? saved.models : uniqueIds;
+      cachedModelMeta = saved;
+      syncModelPickerUi(
+        `已拉取 ${uniqueIds.length} 个模型并写入 Cookie${saved?.truncated ? `（缓存前 ${saved.models.length} 个）` : ""}`,
+      );
+      renderEffortPreview();
+      const base = parseModelEffort(f.elements.requested_model?.value || "").base.replace(
+        /-(low|medium|high|xhigh|max)$/i,
+        "",
+      );
+      const matched = EFFORT_TIERS.filter((t) =>
+        probedModels.some((id) => id.toLowerCase() === `${base}-${t}`.toLowerCase()),
+      );
+      if (!silent) {
+        msg.textContent = matched.length
+          ? `已拉取 ${uniqueIds.length} 个模型并缓存到本机 Cookie，发现后缀分档：${matched.join(" / ")}`
+          : `已拉取 ${uniqueIds.length} 个模型并缓存到本机 Cookie，可直接从下拉列表选择`;
+      }
+    } catch (err) {
+      syncModelPickerUi(probedModels.length ? "" : "自动拉取失败，可手动输入模型或点刷新重试");
+      if (!silent) {
+        msg.textContent = `拉取 /models 失败：${err.message}（不影响手动输入模型名直接测试）`;
+      }
+    } finally {
+      isFetchingModels = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = probedModels.length ? "刷新模型列表" : "拉取模型列表";
+      }
+    }
+  };
+
+  const scheduleAutoFetchModels = () => {
+    clearTimeout(autoFetchTimer);
+    const keyVal = String(f.elements.api_key?.value || "").trim();
+    const urlVal = String(f.elements.base_url?.value || "").trim();
+    if (keyVal.length < 8 || !urlVal) return;
+    if (loadModelCache(urlVal)) return;
+    autoFetchTimer = setTimeout(() => {
+      if (!modal.open || $("#selftest-form") !== f) return;
+      fetchModelsFromRelay({ force: false, silent: true });
+    }, 650);
+  };
+
+  $("#st-model-pick").onchange = (e) => {
+    const val = e.target.value;
+    if (!val) return;
+    $("#st-req-model").value = val;
+    renderEffortPreview();
+  };
+  $("#st-effort-pills").onchange = renderEffortPreview;
+  $("#st-req-model").oninput = () => {
+    const mp = $("#st-model-pick");
+    if (mp && !mp.classList.contains("hidden")) {
+      const cur = $("#st-req-model").value.trim();
+      mp.value = probedModels.includes(cur) ? cur : "";
+    }
+    renderEffortPreview();
+  };
+  $("#st-protocol").onchange = renderEffortPreview;
+  $("#st-probe-models").onclick = () => fetchModelsFromRelay({ force: true, silent: false });
+  $("#st-api-key").oninput = scheduleAutoFetchModels;
+  $("#st-api-key").onblur = () => {
+    clearTimeout(autoFetchTimer);
+    const keyVal = String(f.elements.api_key?.value || "").trim();
+    const urlVal = String(f.elements.base_url?.value || "").trim();
+    if (keyVal.length >= 8 && urlVal && !loadModelCache(urlVal)) {
+      fetchModelsFromRelay({ force: false, silent: true });
+    }
+  };
+
   const readCurrentFormPreset = () => {
     const fd = new FormData(f);
     const stationPick = officialMode ? "" : String(fd.get("station_pick") || "");
     const stationName = String(fd.get("station_name") || "").trim();
     const reqModel = String(fd.get("requested_model") || "").trim();
+    const efforts = getSelectedEfforts();
     return sanitizeAdminPreset({
       name: [stationName || (officialMode ? "官方基准" : "中转站"), reqModel]
         .filter(Boolean)
@@ -2284,6 +3691,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
       max_tokens: Number(fd.get("max_tokens") || 2048),
       timeout: Number(fd.get("timeout") || 45),
       stream: Boolean(f.elements.stream?.checked),
+      efforts,
       publish_official: officialMode && Boolean(f.elements.publish_official?.checked),
     });
   };
@@ -2339,9 +3747,25 @@ function openSelfTest(presetStationId = null, opts = {}) {
       $("#st-station-name").value = st.name;
       $("#st-base-url").value = st.canonical_base_url;
     }
+    hydrateModelsFromCookie();
   };
   pick.onchange = syncPick;
+  $("#st-base-url").oninput = () => {
+    if (!officialMode && pick.value) {
+      const st = stations.find((s) => String(s.id) === pick.value);
+      if (st && $("#st-base-url").value.trim() !== st.canonical_base_url) {
+        pick.value = "";
+      }
+    }
+    hydrateModelsFromCookie();
+  };
+  $("#st-base-url").onblur = () => {
+    if (!hydrateModelsFromCookie()) {
+      scheduleAutoFetchModels();
+    }
+  };
   if (initStationId && !officialMode && !initPreset) syncPick();
+  else hydrateModelsFromCookie();
   if (initPreset) f.elements.api_key?.focus();
 
   f.onsubmit = async (e) => {
@@ -2373,39 +3797,152 @@ function openSelfTest(presetStationId = null, opts = {}) {
       officialMode && Boolean(f.elements.publish_official?.checked);
     const targetEdition = String(fd.get("edition") || defaultEdition).trim();
     const count = Math.max(10, Math.min(50, Number(fd.get("count") || 10)));
-    const maxTokens = Math.max(32, Math.min(16384, Number(fd.get("max_tokens") || 2048)));
-    const timeoutSec = Math.max(5, Math.min(120, Number(fd.get("timeout") || 45)));
+    const maxTokens = Math.max(32, Math.min(32768, Number(fd.get("max_tokens") || 2048)));
+    const timeoutSec = Math.max(5, Math.min(180, Number(fd.get("timeout") || 45)));
     const stream = f.elements.stream.checked;
+    const selectedEfforts = getSelectedEfforts();
 
-    // Immediately clear API key from DOM input BEFORE any request!
+    const runBtn = $("#st-run-btn");
+    const abortBtn = $("#st-abort-btn");
+    const liveBox = $("#st-live-box");
+
+    // Insecure HTTP domain warning (local / IP HTTP passes directly without prompt)
+    if (isInsecureHttpDomain(baseUrl)) {
+      runBtn.disabled = true;
+      const httpChoice = await askInlineConfirm(liveBox, {
+        title: "安全提示：目标地址为明文 HTTP 域名",
+        bodyHtml: `
+          <p>当前目标地址 <code>${esc(baseUrl)}</code> 为公网明文 HTTP 域名，发送请求时 API Key 将明文传输，存在窃听与泄露风险${location.protocol === "https:" ? "；且当前站点为 HTTPS，浏览器可能拦截混合内容请求" : ""}。</p>
+          <p>本地地址（<code>127.0.0.1</code> / <code>localhost</code> / 局域网 IP）可直接放行；公网域名强烈建议改用 HTTPS：</p>
+        `,
+        choices: [
+          { label: "自动改为 HTTPS 并继续", value: "switch_https", primary: true },
+          { label: "已知晓风险，仍用 HTTP 继续", value: "proceed_http" },
+          { label: "取消并修改地址", value: "cancel" },
+        ],
+      });
+      if (httpChoice === "cancel") {
+        key = "";
+        runBtn.disabled = false;
+        liveBox.classList.add("hidden");
+        liveBox.innerHTML = "";
+        return;
+      }
+      if (httpChoice === "switch_https") {
+        baseUrl = baseUrl.replace(/^http:\/\//i, "https://");
+        $("#st-base-url").value = baseUrl;
+        updateHttpDomainWarning();
+      }
+      liveBox.classList.add("hidden");
+      liveBox.innerHTML = "";
+      runBtn.disabled = false;
+    }
+
+    // Pre-flight effort compatibility check BEFORE clearing key / starting session
+    let activePlans = selectedEfforts.length
+      ? selectedEfforts.map((tier) =>
+          resolveEffortMapping({
+            baseModel: requestedModel,
+            protocol,
+            effort: tier,
+            availableModels: probedModels,
+          }),
+        )
+      : [
+          resolveEffortMapping({
+            baseModel: requestedModel,
+            protocol,
+            effort: "default",
+            availableModels: probedModels,
+          }),
+        ];
+
+    const unsupportedPlans = activePlans.filter((p) => !p.supported);
+    const supportedPlans = activePlans.filter((p) => p.supported);
+    if (unsupportedPlans.length) {
+      runBtn.disabled = true;
+      const allUnsupported = supportedPlans.length === 0;
+      const choice = await askInlineConfirm(liveBox, {
+        title: allUnsupported
+          ? "所选思考档位当前模型无原生支持"
+          : "部分思考档位当前模型无原生支持",
+        bodyHtml: `
+          <p>目标模型 <code>${esc(requestedModel)}</code>（协议 <code>${esc(protocol)}</code>）不支持以下勾选档位：</p>
+          ${unsupportedPlans.map((p) => `<p>• <b>${esc(p.effort)}</b>：${esc(p.note)}</p>`).join("")}
+          <p>请确认是否改走<strong>默认无分级兜底测试</strong>（不附加档位参数）${allUnsupported ? "" : "，或跳过不支持的档位"}：</p>
+        `,
+        choices: allUnsupported
+          ? [
+              { label: "确认改走默认无分级兜底", value: "fallback_default", primary: true },
+              { label: "取消并修改配置", value: "cancel" },
+            ]
+          : [
+              {
+                label: `跳过不支持档位，仅测 ${supportedPlans.map((p) => p.effort).join(" / ")}`,
+                value: "skip_unsupported",
+                primary: true,
+              },
+              { label: "全部改走默认无分级兜底", value: "fallback_default" },
+              { label: "取消并修改配置", value: "cancel" },
+            ],
+      });
+      if (choice === "cancel") {
+        key = "";
+        runBtn.disabled = false;
+        liveBox.classList.add("hidden");
+        liveBox.innerHTML = "";
+        return;
+      }
+      if (choice === "fallback_default") {
+        activePlans = [
+          resolveEffortMapping({
+            baseModel: requestedModel,
+            protocol,
+            effort: "default",
+            availableModels: probedModels,
+          }),
+        ];
+      } else if (choice === "skip_unsupported") {
+        activePlans = supportedPlans;
+      }
+    }
+
+    // Immediately clear API key from DOM input BEFORE any network request!
     f.elements.api_key.value = "";
 
     const abortCtrl = new AbortController();
     activeSelfTestAbort = abortCtrl;
-    const runBtn = $("#st-run-btn");
-    const abortBtn = $("#st-abort-btn");
-    const liveBox = $("#st-live-box");
     runBtn.disabled = true;
     abortBtn.classList.remove("hidden");
     liveBox.classList.remove("hidden");
     abortBtn.onclick = () => abortCtrl.abort();
 
     let session = null;
-    let submissions = [];
+    const completedTierRuns = [];
     const startedAt = Math.floor(Date.now() / 1000);
 
-    const renderProgress = (doneCount, totalCount, statusText) => {
+    const renderProgress = (doneCount, totalCount, statusText, currentTierSubs, tierLabel) => {
       const pctDone = totalCount ? Math.round((doneCount / totalCount) * 100) : 0;
+      const rows = currentTierSubs || [];
       liveBox.innerHTML = `
         <div class="bar"><b>${esc(statusText)}</b><span class="push"></span><span class="sub">${doneCount} / ${totalCount}</span></div>
         <div class="st-progress"><div style="width:${pctDone}%"></div></div>
         ${
-          submissions.length
+          completedTierRuns.length
+            ? `<div class="bar" style="margin:6px 0;gap:6px;flex-wrap:wrap">
+                <span class="sub">已完成档位：</span>
+                ${completedTierRuns.map((tr) => `<span class="pill-sm ok">${esc(tr.effort)} (${tr.submissions.length}题)</span>`).join("")}
+              </div>`
+            : ""
+        }
+        ${
+          rows.length
             ? `<div class="scroll"><table>
-                <thead><tr><th>题目 ID</th><th>数据集</th><th>结束原因 / 状态</th><th>TTFT</th><th>总延迟</th><th>Token</th><th>返回模型</th></tr></thead>
-                <tbody>${submissions
+                <thead><tr><th>档位</th><th>题目 ID</th><th>数据集</th><th>结束原因 / 状态</th><th>TTFT</th><th>总延迟</th><th>Token</th><th>返回模型</th></tr></thead>
+                <tbody>${rows
                   .map(
                     (s) => `<tr>
+                      <td><span class="pill-sm info">${esc(tierLabel || "default")}</span></td>
                       <td class="mono">${esc(s.sample_id)}</td>
                       <td>${esc(s.dataset)}</td>
                       <td><span class="pill-sm ${s.error ? "err" : ["stop", "end_turn"].includes(s.finish_reason) ? "info" : "warn"}">${esc(s.error ? "失败 · " + s.error : s.finish_reason || "abnormal")}</span></td>
@@ -2423,7 +3960,19 @@ function openSelfTest(presetStationId = null, opts = {}) {
     };
 
     try {
-      renderProgress(0, count, "① 正在向后端请求随机抽题（不下发标准答案）…");
+      const startEfforts = activePlans
+        .map((p) => p.effort)
+        .filter((eff) => eff !== "default");
+      const totalInitialWork = count * activePlans.length;
+      renderProgress(
+        0,
+        totalInitialWork,
+        startEfforts.length > 1
+          ? `① 正在向后端抽取 1 套共享题库（供 ${startEfforts.join(" / ")} 同题对比，不下发答案）…`
+          : "① 正在向后端请求随机抽题（不下发标准答案）…",
+        [],
+        activePlans[0]?.effort || "default",
+      );
       session = await call("quiz/start", {
         ...(officialMode
           ? { as_official: true, subscription_label: stationName }
@@ -2434,38 +3983,156 @@ function openSelfTest(presetStationId = null, opts = {}) {
         edition: targetEdition,
         model: requestedModel,
         count,
+        ...(startEfforts.length ? { efforts: startEfforts } : {}),
       });
 
       const qs = session.questions || [];
-      for (let i = 0; i < qs.length; i++) {
-        if (abortCtrl.signal.aborted) {
-          submissions.push({ sample_id: qs[i].sample_id, dataset: qs[i].dataset, error: "aborted" });
-          continue;
+      const queue = [...activePlans];
+      let qiIdx = 0;
+
+      while (qiIdx < queue.length) {
+        if (abortCtrl.signal.aborted) break;
+        let plan = queue[qiIdx];
+        let tierSubs = [];
+        let tierStart = Math.floor(Date.now() / 1000);
+        let skipTier = false;
+        let restartAsDefault = false;
+
+        const runTier = async () => {
+          const tierMaxTokens = Math.min(
+            32768,
+            Math.max(maxTokens, plan.minMaxTokens || maxTokens),
+          );
+          const totalWork = qs.length * queue.length;
+          const completedOffset = completedTierRuns.length * qs.length;
+          const deadlineMin = session.deadline_sec
+            ? Math.round(session.deadline_sec / 60)
+            : 10;
+          const merkleTag = session.merkle_root
+            ? ` · Merkle #${session.merkle_root.slice(0, 10)}`
+            : "";
+          const tierTag =
+            plan.effort === "default"
+              ? "默认无分级"
+              : `${plan.effort} 档（${plan.note}）`;
+
+          for (let i = 0; i < qs.length; i++) {
+            if (abortCtrl.signal.aborted) {
+              tierSubs.push({
+                sample_id: qs[i].sample_id,
+                dataset: qs[i].dataset,
+                error: "aborted",
+              });
+              continue;
+            }
+            renderProgress(
+              completedOffset + i,
+              totalWork,
+              `② [${tierTag}] 第 ${i + 1}/${qs.length} 题${qs[i].turns ? ` · ${qs[i].turns.length}轮拆分` : ""} · 限时 ${deadlineMin} 分钟${merkleTag}`,
+              tierSubs,
+              plan.effort,
+            );
+            const sub = await runBlindQuestion({
+              baseUrl: session.base_url,
+              protocol: session.protocol,
+              modelName: plan.requestModel || session.model,
+              bodyPatch: plan.bodyPatch || {},
+              apiKey: key,
+              question: qs[i],
+              maxTokens: tierMaxTokens,
+              timeoutSec,
+              stream,
+              signal: abortCtrl.signal,
+            });
+
+            // Runtime HTTP 400 fallback prompt on first question of a tiered run
+            if (
+              i === 0 &&
+              plan.effort !== "default" &&
+              sub.http_status === 400 &&
+              !abortCtrl.signal.aborted
+            ) {
+              const hasDefaultAlready =
+                completedTierRuns.some((r) => r.effort === "default") ||
+                queue.slice(qiIdx + 1).some((p) => p.effort === "default");
+              const hasRemaining = qiIdx + 1 < queue.length;
+              const choices = [];
+              if (!hasDefaultAlready) {
+                choices.push({
+                  label: "改走默认无分级兜底测试",
+                  value: "fallback_default",
+                  primary: true,
+                });
+              }
+              if (hasRemaining) {
+                choices.push({
+                  label: `跳过 ${plan.effort} 档，继续其余档位`,
+                  value: "skip_tier",
+                  primary: hasDefaultAlready,
+                });
+              }
+              choices.push({ label: "中止本次测试", value: "abort", danger: true });
+
+              const decision = await askInlineConfirm(liveBox, {
+                title: `目标接口拒绝了 ${plan.effort} 档参数（HTTP 400）`,
+                bodyHtml: `
+                  <p>当前映射方式：<code>${esc(plan.note)}</code>（请求模型 <code>${esc(plan.requestModel || session.model)}</code>）</p>
+                  ${sub.error_detail ? `<p class="mono" style="font-size:11.5px;word-break:break-all">接口返回：${esc(sub.error_detail)}</p>` : ""}
+                  <p>该模型或中转站可能不支持此分档参数，请选择是否改走<strong>默认无分级兜底</strong>：</p>
+                `,
+                choices,
+              });
+              if (decision === "fallback_default") {
+                restartAsDefault = true;
+                return;
+              }
+              if (decision === "skip_tier") {
+                skipTier = true;
+                return;
+              }
+              abortCtrl.abort();
+              skipTier = true;
+              return;
+            }
+
+            tierSubs.push(sub);
+            renderProgress(
+              completedOffset + i + 1,
+              totalWork,
+              `[${tierTag}] 已完成 ${i + 1}/${qs.length} 题`,
+              tierSubs,
+              plan.effort,
+            );
+          }
+        };
+
+        await runTier();
+        if (restartAsDefault) {
+          plan = resolveEffortMapping({
+            baseModel: requestedModel,
+            protocol,
+            effort: "default",
+            availableModels: probedModels,
+          });
+          queue[qiIdx] = plan;
+          tierSubs = [];
+          tierStart = Math.floor(Date.now() / 1000);
+          skipTier = false;
+          restartAsDefault = false;
+          await runTier();
         }
-        const deadlineMin = session.deadline_sec
-          ? Math.round(session.deadline_sec / 60)
-          : 6;
-        const merkleTag = session.merkle_root
-          ? ` · Merkle #${session.merkle_root.slice(0, 10)}`
-          : "";
-        renderProgress(
-          i,
-          qs.length,
-          `② 浏览器直连${officialMode ? "官方接口" : "中转站"}推理中（第 ${i + 1}/${qs.length} 题${qs[i].turns ? ` · ${qs[i].turns.length}轮拆分` : ""} · 限时 ${deadlineMin} 分钟内提交${merkleTag}）…`,
-        );
-        const sub = await runBlindQuestion({
-          baseUrl: session.base_url,
-          protocol: session.protocol,
-          modelName: session.model,
-          apiKey: key,
-          question: qs[i],
-          maxTokens,
-          timeoutSec,
-          stream,
-          signal: abortCtrl.signal,
-        });
-        submissions.push(sub);
-        renderProgress(i + 1, qs.length, `已完成 ${i + 1}/${qs.length} 题推理`);
+
+        if (!skipTier && tierSubs.length) {
+          completedTierRuns.push({
+            effort: plan.effort,
+            mapping_mode: plan.mode,
+            request_model: plan.requestModel || session.model,
+            started_at: tierStart,
+            ended_at: Math.max(tierStart, Math.floor(Date.now() / 1000)),
+            submissions: tierSubs,
+          });
+        }
+        qiIdx++;
       }
     } catch (err) {
       key = "";
@@ -2482,42 +4149,77 @@ function openSelfTest(presetStationId = null, opts = {}) {
       abortBtn.classList.add("hidden");
     }
 
-    // Step 3: Submit to backend blind grading (NEVER includes API key; backend scores & discards response_text immediately)
+    if (!completedTierRuns.length) {
+      liveBox.innerHTML = `<div class="pop-item">测试已中止或所有档位均已跳过，未向后端提交成绩（API Key 已清除）。</div>`;
+      return;
+    }
+
+    // Step 3: Submit to backend blind grading (NEVER includes API key or transient error_detail)
     const endedAt = Math.max(startedAt, Math.floor(Date.now() / 1000));
+    const totalDone = completedTierRuns.reduce((a, r) => a + r.submissions.length, 0);
     renderProgress(
-      submissions.length,
-      submissions.length,
+      totalDone,
+      totalDone,
       publishOfficial
-        ? "③ API Key 已清除，正在后端盲评并上报为官方基准数据…"
-        : "③ API Key 已清除，正在提交后端盲评并写入待审核队列…",
+        ? `③ API Key 已清除，正在后端盲评 ${completedTierRuns.length} 组结果并上报官方基准…`
+        : `③ API Key 已清除，正在提交 ${completedTierRuns.length} 组同题结果进行后端盲评…`,
+      completedTierRuns[completedTierRuns.length - 1].submissions,
+      completedTierRuns[completedTierRuns.length - 1].effort,
     );
+
+    const stripSub = ({ dataset, http_status, error_detail, ...rest }) => rest;
+    const officialExtra = publishOfficial
+      ? {
+          publish_official: true,
+          subscription_label: stationName,
+          edition: targetEdition,
+          target_model: targetModel,
+        }
+      : {};
 
     let gradedRes;
     try {
-      gradedRes = await call("quiz/submit", {
-        session_id: session.session_id,
-        started_at: startedAt,
-        ended_at: endedAt,
-        ...(publishOfficial
+      const payload =
+        completedTierRuns.length > 1
           ? {
-              publish_official: true,
-              subscription_label: stationName,
-              edition: targetEdition,
-              target_model: targetModel,
+              session_id: session.session_id,
+              started_at: startedAt,
+              ended_at: endedAt,
+              ...officialExtra,
+              tier_runs: completedTierRuns.map((tr) => ({
+                effort: tr.effort,
+                mapping_mode: tr.mapping_mode,
+                request_model: tr.request_model,
+                started_at: tr.started_at,
+                ended_at: tr.ended_at,
+                submissions: tr.submissions.map(stripSub),
+              })),
             }
-          : {}),
-        submissions: submissions.map(({ dataset, ...rest }) => rest),
-      });
+          : {
+              session_id: session.session_id,
+              started_at: completedTierRuns[0].started_at,
+              ended_at: completedTierRuns[0].ended_at,
+              effort: completedTierRuns[0].effort,
+              mapping_mode: completedTierRuns[0].mapping_mode,
+              ...officialExtra,
+              submissions: completedTierRuns[0].submissions.map(stripSub),
+            };
+      gradedRes = await call("quiz/submit", payload);
     } catch (err) {
-      submissions = [];
+      completedTierRuns.length = 0;
       msg.textContent = `盲评提交失败：${err.message}`;
       return;
     } finally {
       // Drop all transient response_text from browser memory as well
-      submissions = [];
+      completedTierRuns.length = 0;
     }
 
-    const rec = gradedRes.record;
+    const resultList =
+      Array.isArray(gradedRes.results) && gradedRes.results.length
+        ? gradedRes.results.map((x) => x.record || x)
+        : [gradedRes.record];
+    const rec = resultList[0];
+
     if (gradedRes.quota && currentUser) {
       currentUser = { ...currentUser, ...gradedRes.quota };
       syncAuthBtn();
@@ -2525,20 +4227,103 @@ function openSelfTest(presetStationId = null, opts = {}) {
     if (gradedRes.published_official) {
       await load();
     }
-    saveLocalSelfTest(rec);
+    for (const item of resultList) {
+      saveLocalSelfTest(item);
+    }
     renderSelfTestHistory();
 
-    const hasCorsFail = (rec.attempts || []).some((a) => a.error === "cors");
+    const hasCorsFail = resultList.some((r) =>
+      (r.attempts || []).some((a) => a.error === "cors"),
+    );
+    const tierSuspect = Boolean(gradedRes.tier_comparison?.tier_no_scaling_suspect);
+
+    if (resultList.length > 1) {
+      const avgOut = (r) => {
+        const vals = (r.attempts || [])
+          .map((a) => a.output)
+          .filter((v) => typeof v === "number" && v > 0);
+        return vals.length
+          ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length)
+          : null;
+      };
+      liveBox.innerHTML = `
+        <div class="st-security-banner" style="margin-top:12px">
+          ${
+            gradedRes.published_official
+              ? `✓ 同题多档盲评完成并已直接上报为<strong>官方基准数据</strong>（共 ${resultList.length} 档）！API Key 与回复正文均已彻底清除，主榜官方差值与趋势图已实时刷新。`
+              : `✓ 同题多档盲评完成（共 ${resultList.length} 档，复用同一会话 <code>${esc(session.session_id)}</code>）！API Key 与回复正文均已彻底清除，已进入<strong>管理员待审核队列（pending）</strong>。`
+          }
+        </div>
+        ${
+          tierSuspect
+            ? `<div class="pop-item" style="border-color:var(--amber)"><b>⚠ 疑似档位未生效 / 静默降档提醒：</b>跨档对比中，高档位与低档位的平均输出 Token（比值 ${gradedRes.tier_comparison.out_ratio ?? "—"}）与延迟（比值 ${gradedRes.tier_comparison.latency_ratio ?? "—"}）几乎无增长，中转站可能忽略了思考档位参数。</div>`
+            : ""
+        }
+        ${
+          hasCorsFail
+            ? `<div class="pop-item" style="border-color:var(--amber)"><b>未开启 CORS 跨域提示：</b>目标中转站未返回 <code>Access-Control-Allow-Origin</code> 响应头，浏览器阻止了前端直连请求。</div>`
+            : ""
+        }
+        <h3 style="margin:12px 0 6px;font-size:14px">同题多档盲评对比（共享 ${rec.samples_total} 题）</h3>
+        <div class="scroll"><table>
+          <thead><tr><th>档位 / 模型名</th><th>盲评得分</th><th>通过</th><th>平均 TTFT</th><th>平均延迟</th><th>均题输出 Token</th><th>截断+异常 / 失败</th></tr></thead>
+          <tbody>${resultList
+            .map((r) => {
+              const ao = avgOut(r);
+              return `<tr>
+                <td class="mono"><span class="pill-sm info">${esc(r.effort || "default")}</span> ${esc(r.requested_model)}</td>
+                <td><b>${Number(r.score).toFixed(2)}</b></td>
+                <td>${r.samples_passed} / ${r.samples_total}</td>
+                <td>${r.avg_ttft_ms != null ? r.avg_ttft_ms + "ms" : "—"}</td>
+                <td>${r.avg_latency_ms != null ? r.avg_latency_ms + "ms" : "—"}</td>
+                <td>${ao != null ? ao : "—"}</td>
+                <td>${r.truncations + r.anomalies} / ${r.failures}</td>
+              </tr>`;
+            })
+            .join("")}</tbody>
+        </table></div>
+        ${resultList
+          .map(
+            (r) => `<details style="margin-top:8px">
+              <summary>展开 ${esc(r.effort || "default")} 档明细（${esc(r.requested_model)} · ${Number(r.score).toFixed(1)} 分）</summary>
+              <div class="scroll"><table>
+                <thead><tr><th>题目 ID</th><th>数据集</th><th>状态</th><th>得分</th><th>TTFT</th><th>总延迟</th><th>Token</th></tr></thead>
+                <tbody>${(r.attempts || [])
+                  .map(
+                    (a) => `<tr>
+                      <td class="mono">${esc(a.sample)}</td>
+                      <td>${esc(a.dataset || "—")}</td>
+                      <td><span class="pill-sm ${a.outcome === "ok" ? "ok" : a.outcome === "failed" ? "err" : "warn"}">${esc(a.outcome)}${a.error ? " · " + esc(a.error) : ""}</span></td>
+                      <td>${a.score != null ? a.score : "0"}</td>
+                      <td>${a.ttft_ms != null ? a.ttft_ms + "ms" : "—"}</td>
+                      <td>${a.latency_ms != null ? a.latency_ms + "ms" : "—"}</td>
+                      <td>${a.total ?? (a.input != null && a.output != null ? a.input + a.output : "—")}</td>
+                    </tr>`,
+                  )
+                  .join("")}</tbody>
+              </table></div>
+            </details>`,
+          )
+          .join("")}
+        <details style="margin-top:10px">
+          <summary>查看已落库的脱敏 JSON（核对不含 API Key、题目与响应原文）</summary>
+          <pre class="json-box">${esc(JSON.stringify(resultList, null, 2))}</pre>
+        </details>
+      `;
+      return;
+    }
+
+    const baseReqModel = parseModelEffort(rec.requested_model).base;
     const modelMismatch =
       rec.reported_model &&
-      !rec.reported_model.toLowerCase().includes(rec.requested_model.toLowerCase());
+      !rec.reported_model.toLowerCase().includes(baseReqModel.toLowerCase());
 
     liveBox.innerHTML = `
       <div class="st-security-banner" style="margin-top:12px">
         ${
           gradedRes.published_official
             ? `✓ 盲评完成并已直接上报为<strong>官方基准数据</strong>！API Key 与回复正文均已彻底清除。已写入 <code>${esc(gradedRes.official.edition)} / ${esc(gradedRes.official.model)}</code>（标签：<b>${esc(gradedRes.official.subscription_label)}</b>，得分 <b>${Number(gradedRes.official.score).toFixed(2)}</b>），主榜官方差值与趋势图已实时刷新。`
-            : `✓ 盲评完成！API Key 与回复正文均已彻底清除。本记录（会话 <code>${esc(rec.session_id)}</code>）已进入<strong>管理员待审核队列（pending）</strong>，审核通过前对外不可见。`
+            : `✓ 盲评完成！API Key 与回复正文均已彻底清除。本记录（会话 <code>${esc(rec.session_id)}</code>${rec.effort && rec.effort !== "default" ? ` · 档位 <b>${esc(rec.effort)}</b>` : " · 默认无分级"}）已进入<strong>管理员待审核队列（pending）</strong>，审核通过前对外不可见。`
         }
       </div>
       ${
@@ -2644,11 +4429,11 @@ function renderSelfTestHistory() {
         .map((r, idx) => {
           const mismatch =
             r.reported_model &&
-            !r.reported_model.toLowerCase().includes(r.requested_model.toLowerCase());
+            !r.reported_model.toLowerCase().includes(parseModelEffort(r.requested_model).base.toLowerCase());
           return `<tr>
             <td>${date(r.ended_at).slice(5, 16)}${r.submitter_name ? `<small>by ${esc(r.submitter_name)}</small>` : ""}</td>
             <td><b>${esc(r.station_name)}</b><small>${esc(r.base_url)}</small></td>
-            <td class="mono">${esc(r.requested_model)}${r.reported_model ? ` → <span class="${mismatch ? "rate-warn" : ""}">${esc(r.reported_model)}</span>` : ""}</td>
+            <td class="mono">${esc(r.requested_model)}${r.effort && r.effort !== "default" ? ` <span class="pill-sm info">${esc(r.effort)}</span>` : ""}${r.reported_model ? ` → <span class="${mismatch ? "rate-warn" : ""}">${esc(r.reported_model)}</span>` : ""}</td>
             <td><b>${Number(r.score).toFixed(1)}</b><small>${r.samples_passed}/${r.samples_total} 通过</small></td>
             <td>${r.avg_ttft_ms != null ? r.avg_ttft_ms + "ms" : "—"}<small>总 ${r.avg_latency_ms != null ? r.avg_latency_ms + "ms" : "—"}</small></td>
             <td>${(r.truncations || 0) + (r.anomalies || 0)} / ${r.failures || 0}</td>
@@ -2887,7 +4672,7 @@ async function admin() {
                   <button type="button" class="chip-btn" style="color:var(--red)" data-preset-del="${esc(p.id)}">删除</button>
                 </div>
                 <div class="sub" style="margin-top:4px">
-                  <span class="mono">${esc(p.base_url)}</span> · ${esc(p.protocol)} · ${p.count} 题 · max_tokens ${p.max_tokens} · 超时 ${p.timeout}s · 批次 ${esc(p.edition)}${p.officialMode && p.target_model && p.target_model !== p.requested_model ? ` · 对标 ${esc(p.target_model)}` : ""}
+                  <span class="mono">${esc(p.base_url)}</span> · ${esc(p.protocol)} · ${p.count} 题 · ${p.efforts?.length ? `档位 ${esc(p.efforts.join("/"))}` : "默认无分级"} · max_tokens ${p.max_tokens} · 超时 ${p.timeout}s · 批次 ${esc(p.edition)}${p.officialMode && p.target_model && p.target_model !== p.requested_model ? ` · 对标 ${esc(p.target_model)}` : ""}
                 </div>
               </div>`,
             )
@@ -2912,7 +4697,7 @@ async function admin() {
             .map((r) => {
               const mismatch =
                 r.reported_model &&
-                !r.reported_model.toLowerCase().includes(r.requested_model.toLowerCase());
+                !r.reported_model.toLowerCase().includes(parseModelEffort(r.requested_model).base.toLowerCase());
               const stCls =
                 r.status === "approved" ? "ok" : r.status === "rejected" ? "err" : "warn";
               const stLabel = r.promoted_task_id?.startsWith("official:")
@@ -2935,6 +4720,9 @@ async function admin() {
               if (flags.includes("context_truncation_suspect")) {
                 flagPills.push(`<span class="pill-sm err">⚠ 疑似多轮上下文截断</span>`);
               }
+              if (flags.includes("tier_no_scaling_suspect")) {
+                flagPills.push(`<span class="pill-sm warn">⚠ 疑似档位未生效/静默降档</span>`);
+              }
               if (flags.includes("high_abandon") || r.anti_cheat_flag === "high_abandon") {
                 flagPills.push(`<span class="pill-sm warn">⚠ 高弃考率 (${ab?.abandoned_24h ?? 0}/${ab?.total_24h ?? 0})</span>`);
               }
@@ -2946,6 +4734,7 @@ async function admin() {
               return `<div class="pop-item" data-st-card="${esc(r.id)}">
                 <div class="bar">
                   <b>${esc(r.station_name)}</b>
+                  ${r.effort && r.effort !== "default" ? `<span class="pill-sm info">${esc(r.effort)}</span>` : ""}
                   <span class="mono" style="color:var(--text-3)">${esc(r.base_url)}</span>
                   <span class="push"></span>
                   <span class="pill-sm ${stCls}">${stLabel}</span>

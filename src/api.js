@@ -1,6 +1,11 @@
 import { classifyAndScoreAttempt, SCORERS } from "./scorers.js";
 import { hasSmtpConfig, resolveMailFrom, sendSmtpMail } from "./smtp.js";
 import {
+  EFFORT_TIERS,
+  formatModelWithEffort,
+  normalizeEfforts,
+} from "./effort.js";
+import {
   ABANDON_LOCK_24H,
   ABANDON_WARN_24H,
   QUIZ_MAX_COUNT,
@@ -168,6 +173,27 @@ export function canonical(s) {
     /\.[a-z]{2,}$/i.test(u.hostname) &&
       !u.hostname.endsWith(".localhost") &&
       !/\/(completions|responses|messages)\/*$/i.test(s),
+    "请填写基础地址而非推理端点",
+  );
+  return u.href.replace(/\/+$/, "");
+}
+export function canonicalSelfTestUrl(s) {
+  const raw = text(s);
+  check(
+    /^https?:\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::\d{1,5})?(?:\/[a-z0-9._~-]+)*\/*$/i.test(
+      raw,
+    ) && !/\/\.{1,2}(\/|$)/.test(raw),
+    "请输入规范的 HTTP 或 HTTPS API 基础地址",
+  );
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    check(false, "地址无效");
+  }
+  check(!u.username && !u.password, "地址不得包含认证信息");
+  check(
+    !/\/(completions|responses|messages)\/*$/i.test(u.pathname),
     "请填写基础地址而非推理端点",
   );
   return u.href.replace(/\/+$/, "");
@@ -852,25 +878,11 @@ export async function api(req, env) {
       const asOfficial = Boolean(b.as_official);
       check(!asOfficial || user.is_admin, "仅管理员可发起官方基准自测", 403);
 
-      const parseAdminOrPublicBaseUrl = (rawUrl) => {
-        if (
-          user.is_admin &&
-          env.localDemo &&
-          typeof rawUrl === "string" &&
-          /^http:\/\/(127\.0\.0\.1|localhost)(:\d{1,5})?(?:\/[a-z0-9._~-]+)*\/*$/i.test(
-            rawUrl.trim(),
-          )
-        ) {
-          return rawUrl.trim().replace(/\/+$/, "");
-        }
-        return canonical(rawUrl);
-      };
-
       let stationId = null;
       let stationName = "";
       let baseUrl = "";
       if (asOfficial) {
-        baseUrl = parseAdminOrPublicBaseUrl(b.base_url);
+        baseUrl = canonicalSelfTestUrl(b.base_url);
         stationName = text(
           b.subscription_label || b.station_name || "官方 API 实测",
         );
@@ -884,7 +896,7 @@ export async function api(req, env) {
         stationName = st.name;
         baseUrl = st.canonical_base_url;
       } else {
-        baseUrl = parseAdminOrPublicBaseUrl(b.base_url);
+        baseUrl = canonicalSelfTestUrl(b.base_url);
         stationName = text(b.station_name);
         const matched = await query(
           "SELECT id,name FROM stations WHERE canonical_base_url=? AND status='approved'",
@@ -906,6 +918,8 @@ export async function api(req, env) {
         count >= QUIZ_MIN_COUNT && count <= QUIZ_MAX_COUNT,
         `单次抽题数量需在 ${QUIZ_MIN_COUNT}–${QUIZ_MAX_COUNT} 之间`,
       );
+      const requestedEfforts = normalizeEfforts(b.efforts);
+      const tierCount = requestedEfforts.length || 1;
 
       const requestedDs =
         Array.isArray(b.datasets) && b.datasets.length
@@ -1069,7 +1083,7 @@ export async function api(req, env) {
 
       const drawn = randShuffle(allItems);
       const sessionId = `qz-${now}-${crypto.randomUUID().slice(0, 12)}`;
-      const deadlineSec = computeSessionDeadlineSec(drawn.length);
+      const deadlineSec = computeSessionDeadlineSec(drawn.length, tierCount);
       const expiresAt = now + deadlineSec;
 
       // Assign opaque per-session slot IDs (q-01, q-02, ...) + build SHA-256 Merkle commitment
@@ -1100,8 +1114,8 @@ export async function api(req, env) {
       const sessionTree = await buildMerkleTree(merkleLeaves);
       const usedDatasets = [...new Set(drawn.map((q) => q.dataset))].sort();
       await query(
-        `INSERT INTO quiz_sessions(session_id,user_id,station_id,station_name,base_url,protocol,edition,model,datasets_json,sample_ids_json,merkle_root,created_at,expires_at,submitted_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`,
+        `INSERT INTO quiz_sessions(session_id,user_id,station_id,station_name,base_url,protocol,edition,model,datasets_json,sample_ids_json,efforts_json,merkle_root,created_at,expires_at,submitted_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`,
         sessionId,
         user.id,
         stationId,
@@ -1112,6 +1126,7 @@ export async function api(req, env) {
         reqModel,
         JSON.stringify(usedDatasets),
         JSON.stringify(slots),
+        JSON.stringify(requestedEfforts),
         sessionTree.root,
         now,
         expiresAt,
@@ -1129,6 +1144,7 @@ export async function api(req, env) {
         protocol,
         edition: ed,
         model: reqModel,
+        efforts: requestedEfforts,
         datasets: usedDatasets,
         questions: drawn.map((q, idx) => ({
           sample_id: slots[idx].slot_id,
@@ -1212,11 +1228,38 @@ export async function api(req, env) {
       const dbIds = slotList
         .filter((s) => !s.scorer || s.answer == null)
         .map((s) => s.sample_id);
+
+      const isMultiTier = Array.isArray(b.tier_runs);
+      const incomingRuns = isMultiTier
+        ? b.tier_runs
+        : [
+            {
+              effort: b.effort ?? "default",
+              mapping_mode: b.mapping_mode ?? "default",
+              request_model: b.request_model ?? null,
+              started_at: b.started_at ?? sess.created_at,
+              ended_at: b.ended_at ?? now,
+              submissions: b.submissions,
+            },
+          ];
       check(
-        Array.isArray(b.submissions) &&
-          b.submissions.length === slotList.length,
-        "须提交本次抽题会话的全部题目结果",
+        incomingRuns.length >= 1 && incomingRuns.length <= 6,
+        "提交档位数量需在 1–6 之间",
       );
+      const seenEfforts = new Set();
+      for (const tr of incomingRuns) {
+        const effKey = String(tr?.effort || "default").trim().toLowerCase();
+        check(
+          effKey === "default" || EFFORT_TIERS.includes(effKey),
+          `无效的分级档位：${effKey}`,
+        );
+        check(!seenEfforts.has(effKey), `存在重复提交的分级档位：${effKey}`);
+        seenEfforts.add(effKey);
+        check(
+          Array.isArray(tr.submissions) && tr.submissions.length === slotList.length,
+          "须提交本次抽题会话的全部题目结果",
+        );
+      }
 
       const qRows = dbIds.length
         ? await rows(
@@ -1242,251 +1285,314 @@ export async function api(req, env) {
         "unknown",
       ]);
 
-      const seenSlots = new Set();
-      const cleanAttempts = [];
-      const resultLeaves = [];
-      let passed = 0,
-        truncations = 0,
-        anomalies = 0,
-        failures = 0;
-      let pubTotal = 0,
-        pubPoints = 0,
-        privTotal = 0,
-        privPoints = 0,
-        permTotal = 0,
-        permPoints = 0,
-        dynTotal = 0,
-        dynPoints = 0,
-        mtTotal = 0,
-        mtPoints = 0,
-        singleTotal = 0,
-        singlePoints = 0;
-      let knownTokens = 0,
-        usageCount = 0;
-      const ttfts = [],
-        lats = [],
-        tpsList = [];
-      const repModels = new Set();
-
-      for (const sub of b.submissions) {
-        const slotId = text(sub.sample_id);
-        const slot = slotMap.get(slotId);
-        check(slot && !seenSlots.has(slotId), "题目 ID 不在本次抽题清单中或存在重复");
-        seenSlots.add(slotId);
-        const dbQ = qMap.get(slot.sample_id);
-        const question =
-          slot.scorer && slot.answer != null
-            ? {
-                sample_id: slot.sample_id,
-                dataset: slot.dataset,
-                visibility: slot.visibility || "private",
-                scorer: slot.scorer,
-                answer: slot.answer,
-                meta: slot.meta || {},
-              }
-            : dbQ;
-        check(question, "题库记录缺失");
-
-        const errClass = sub.error == null || sub.error === "" ? null : text(sub.error);
-        if (errClass) check(allowedErrs.has(errClass), "错误类型无效");
-        const finishReason =
-          sub.finish_reason == null || sub.finish_reason === ""
-            ? null
-            : text(sub.finish_reason);
-        const responseText =
-          typeof sub.response_text === "string"
-            ? sub.response_text.slice(0, 64000)
-            : "";
-
-        // Compute privacy-preserving response SHA-256 for Merkle leaf, blind grade, then discard responseText!
-        const responseHash = await sha256Hex(responseText);
-        const graded = classifyAndScoreAttempt({
-          finish_reason: finishReason,
-          error: errClass,
-          response_text: responseText,
-          question,
-        });
-
-        const pts = graded.outcome === "ok" ? (graded.score ?? 0) : 0;
-        const probeKind = slot.probe_kind || (question.visibility === "private" ? "private" : "public");
-        if (question.visibility === "private") {
-          privTotal++;
-          privPoints += pts;
-        } else {
-          pubTotal++;
-          pubPoints += pts;
-        }
-        if (slot.permuted) {
-          permTotal++;
-          permPoints += pts;
-        }
-        if (probeKind === "dynamic" || probeKind === "multiturn_split") {
-          dynTotal++;
-          dynPoints += pts;
-        }
-        if (probeKind === "multiturn_split") {
-          mtTotal++;
-          mtPoints += pts;
-        } else {
-          singleTotal++;
-          singlePoints += pts;
-        }
-
-        if (graded.outcome === "ok" && graded.score === 1) passed++;
-        else if (graded.outcome === "truncated") truncations++;
-        else if (graded.outcome === "abnormal") anomalies++;
-        else if (graded.outcome === "failed") failures++;
-
-        // Store opaque slot_id for private/dynamic/multiturn items so private sample_ids are never leaked publicly
-        const row = {
-          sample: question.visibility === "private" ? slotId : question.sample_id,
-          dataset: question.dataset,
-          outcome: graded.outcome,
-        };
-        if (probeKind === "multiturn_split") row.probe_kind = "multiturn_split";
-        if (graded.finish_reason) row.finish_reason = graded.finish_reason;
-        if (errClass) row.error = errClass;
-        if (graded.outcome === "ok") row.score = graded.score;
-
-        const lat = sub.latency_ms == null ? null : num(sub.latency_ms, 600000);
-        const ttft = sub.ttft_ms == null ? null : num(sub.ttft_ms, 600000);
-        if (lat != null) {
-          row.latency_ms = lat;
-          lats.push(lat);
-        }
-        if (ttft != null) {
-          row.ttft_ms = ttft;
-          ttfts.push(ttft);
-        }
-
-        const inp = sub.input == null ? null : num(sub.input);
-        const out = sub.output == null ? null : num(sub.output);
-        const tot = sub.total == null ? null : num(sub.total);
-        const hasUsage = (inp ?? 0) > 0 || (out ?? 0) > 0 || (tot ?? 0) > 0;
-        if (hasUsage) {
-          if (inp != null) row.input = inp;
-          if (out != null) row.output = out;
-          if (tot != null) row.total = tot;
-          const t = tot ?? (inp != null && out != null ? inp + out : null);
-          if (t != null) {
-            knownTokens += t;
-            usageCount++;
-          }
-          if (out && lat && lat > 0) {
-            const genMs = Math.max(50, lat - (ttft || 0));
-            tpsList.push((out * 1000) / genMs);
-          }
-        }
-
-        if (sub.reported_model != null && sub.reported_model !== "") {
-          const rm = text(sub.reported_model);
-          row.reported_model = rm;
-          repModels.add(rm);
-        }
-        cleanAttempts.push(row);
-        resultLeaves.push(
-          JSON.stringify([
-            sessionId,
-            slotId,
-            slot.prompt_sha256 || "",
-            responseHash,
-            graded.outcome,
-            graded.outcome === "ok" ? (graded.score ?? 0) : 0,
-            lat ?? -1,
-          ]),
-        );
-      }
-
-      const start = num(b.started_at ?? sess.created_at);
-      const end = Math.max(start, num(b.ended_at ?? now, now + 60));
-      const totalN = cleanAttempts.length;
-      const points = pubPoints + privPoints;
-      const gradeScore = Number(((100 * points) / totalN).toFixed(2));
-      const pctOf = (p, t) => (t > 0 ? Number(((100 * p) / t).toFixed(2)) : null);
-      const publicScore = pctOf(pubPoints, pubTotal);
-      const privateScore = pctOf(privPoints, privTotal);
-      const permutedScore = pctOf(permPoints, permTotal);
-      const dynamicScore = pctOf(dynPoints, dynTotal);
-      const multiturnScore = pctOf(mtPoints, mtTotal);
-      const singleScore = pctOf(singlePoints, singleTotal);
+      const publishOfficial = Boolean(b.publish_official);
+      check(!publishOfficial || user.is_admin, "仅管理员可上报官方基准数据", 403);
 
       const abandonStats = user.is_admin
         ? { abandoned_24h: 0, total_24h: 0, active_open: 0, abandon_rate: 0 }
         : await getUserAbandonStats(user.id);
-
-      const flags = [];
-      if (
-        publicScore != null &&
-        privateScore != null &&
-        publicScore >= 60 &&
-        publicScore - privateScore >= 35
-      ) {
-        flags.push("suspected_lookup");
-      }
-      if (
-        publicScore != null &&
-        dynamicScore != null &&
-        publicScore >= 60 &&
-        publicScore - dynamicScore >= 40
-      ) {
-        flags.push("dynamic_drop");
-      }
-      if (
-        multiturnScore != null &&
-        singleScore != null &&
-        singleScore >= 70 &&
-        multiturnScore === 0
-      ) {
-        flags.push("context_truncation_suspect");
-      }
-      if (!user.is_admin && abandonStats.abandoned_24h >= ABANDON_WARN_24H) {
-        flags.push("high_abandon");
-      }
-
-      const antiCheatFlag =
-        flags.some((f) => f === "suspected_lookup" || f === "dynamic_drop" || f === "context_truncation_suspect")
-          ? "suspected_cheating"
-          : flags.includes("high_abandon")
-            ? "high_abandon"
-            : privTotal === 0
-              ? "no_private"
-              : "normal";
-
-      const resultTree = await buildMerkleTree(resultLeaves);
-      const antiCheatDetail = {
-        session_merkle_root: sess.merkle_root || null,
-        result_merkle_root: resultTree.root,
-        result_leaves: resultLeaves,
-        probe_scores: {
-          public: publicScore,
-          private: privateScore,
-          permuted: permutedScore,
-          dynamic: dynamicScore,
-          multiturn: multiturnScore,
-        },
-        probe_counts: {
-          public: pubTotal,
-          private: privTotal,
-          permuted: permTotal,
-          dynamic: dynTotal,
-          multiturn: mtTotal,
-        },
-        abandon_stats: abandonStats,
-        flags,
-      };
-
-      const avg = (arr) =>
-        arr.length ? arr.reduce((a, x) => a + x, 0) / arr.length : null;
-      const avgTtft = ttfts.length ? Math.round(avg(ttfts)) : null;
-      const avgLat = lats.length ? Math.round(avg(lats)) : null;
-      const avgTps = tpsList.length ? Number(avg(tpsList).toFixed(2)) : null;
-      const reportedModel = [...repModels].join(", ").slice(0, 120) || null;
       const datasets = JSON.parse(sess.datasets_json || "[]");
       const suiteName = datasets.join(",") || "quiz";
-      const recordId = `st-${sessionId}`;
 
-      const publishOfficial = Boolean(b.publish_official);
-      check(!publishOfficial || user.is_admin, "仅管理员可上报官方基准数据", 403);
+      const gradeTierRun = async (tr) => {
+        const effKey = String(tr.effort || "default").trim().toLowerCase();
+        const effortVal = effKey === "default" ? null : effKey;
+        const mappingMode =
+          tr.mapping_mode != null ? text(String(tr.mapping_mode).slice(0, 40)) : "default";
+        const seenSlots = new Set();
+        const cleanAttempts = [];
+        const resultLeaves = [];
+        let passed = 0,
+          truncations = 0,
+          anomalies = 0,
+          failures = 0;
+        let pubTotal = 0,
+          pubPoints = 0,
+          privTotal = 0,
+          privPoints = 0,
+          permTotal = 0,
+          permPoints = 0,
+          dynTotal = 0,
+          dynPoints = 0,
+          mtTotal = 0,
+          mtPoints = 0,
+          singleTotal = 0,
+          singlePoints = 0;
+        let knownTokens = 0,
+          usageCount = 0;
+        const ttfts = [],
+          lats = [],
+          tpsList = [],
+          outTokList = [];
+        const repModels = new Set();
+
+        for (const sub of tr.submissions) {
+          const slotId = text(sub.sample_id);
+          const slot = slotMap.get(slotId);
+          check(slot && !seenSlots.has(slotId), "题目 ID 不在本次抽题清单中或存在重复");
+          seenSlots.add(slotId);
+          const dbQ = qMap.get(slot.sample_id);
+          const question =
+            slot.scorer && slot.answer != null
+              ? {
+                  sample_id: slot.sample_id,
+                  dataset: slot.dataset,
+                  visibility: slot.visibility || "private",
+                  scorer: slot.scorer,
+                  answer: slot.answer,
+                  meta: slot.meta || {},
+                }
+              : dbQ;
+          check(question, "题库记录缺失");
+
+          const errClass = sub.error == null || sub.error === "" ? null : text(sub.error);
+          if (errClass) check(allowedErrs.has(errClass), "错误类型无效");
+          const finishReason =
+            sub.finish_reason == null || sub.finish_reason === ""
+              ? null
+              : text(sub.finish_reason);
+          const responseText =
+            typeof sub.response_text === "string"
+              ? sub.response_text.slice(0, 64000)
+              : "";
+
+          const responseHash = await sha256Hex(responseText);
+          const graded = classifyAndScoreAttempt({
+            finish_reason: finishReason,
+            error: errClass,
+            response_text: responseText,
+            question,
+          });
+
+          const pts = graded.outcome === "ok" ? (graded.score ?? 0) : 0;
+          const probeKind = slot.probe_kind || (question.visibility === "private" ? "private" : "public");
+          if (question.visibility === "private") {
+            privTotal++;
+            privPoints += pts;
+          } else {
+            pubTotal++;
+            pubPoints += pts;
+          }
+          if (slot.permuted) {
+            permTotal++;
+            permPoints += pts;
+          }
+          if (probeKind === "dynamic" || probeKind === "multiturn_split") {
+            dynTotal++;
+            dynPoints += pts;
+          }
+          if (probeKind === "multiturn_split") {
+            mtTotal++;
+            mtPoints += pts;
+          } else {
+            singleTotal++;
+            singlePoints += pts;
+          }
+
+          if (graded.outcome === "ok" && graded.score === 1) passed++;
+          else if (graded.outcome === "truncated") truncations++;
+          else if (graded.outcome === "abnormal") anomalies++;
+          else if (graded.outcome === "failed") failures++;
+
+          const row = {
+            sample: question.visibility === "private" ? slotId : question.sample_id,
+            dataset: question.dataset,
+            outcome: graded.outcome,
+          };
+          if (probeKind === "multiturn_split") row.probe_kind = "multiturn_split";
+          if (graded.finish_reason) row.finish_reason = graded.finish_reason;
+          if (errClass) row.error = errClass;
+          if (graded.outcome === "ok") row.score = graded.score;
+
+          const lat = sub.latency_ms == null ? null : num(sub.latency_ms, 600000);
+          const ttft = sub.ttft_ms == null ? null : num(sub.ttft_ms, 600000);
+          if (lat != null) {
+            row.latency_ms = lat;
+            lats.push(lat);
+          }
+          if (ttft != null) {
+            row.ttft_ms = ttft;
+            ttfts.push(ttft);
+          }
+
+          const inp = sub.input == null ? null : num(sub.input);
+          const out = sub.output == null ? null : num(sub.output);
+          const tot = sub.total == null ? null : num(sub.total);
+          const hasUsage = (inp ?? 0) > 0 || (out ?? 0) > 0 || (tot ?? 0) > 0;
+          if (hasUsage) {
+            if (inp != null) row.input = inp;
+            if (out != null) {
+              row.output = out;
+              outTokList.push(out);
+            }
+            if (tot != null) row.total = tot;
+            const t = tot ?? (inp != null && out != null ? inp + out : null);
+            if (t != null) {
+              knownTokens += t;
+              usageCount++;
+            }
+            if (out && lat && lat > 0) {
+              const genMs = Math.max(50, lat - (ttft || 0));
+              tpsList.push((out * 1000) / genMs);
+            }
+          }
+
+          if (sub.reported_model != null && sub.reported_model !== "") {
+            const rm = text(sub.reported_model);
+            row.reported_model = rm;
+            repModels.add(rm);
+          }
+          cleanAttempts.push(row);
+          resultLeaves.push(
+            JSON.stringify([
+              sessionId,
+              effortVal || "default",
+              slotId,
+              slot.prompt_sha256 || "",
+              responseHash,
+              graded.outcome,
+              graded.outcome === "ok" ? (graded.score ?? 0) : 0,
+              lat ?? -1,
+            ]),
+          );
+        }
+
+        const start = num(tr.started_at ?? sess.created_at);
+        const end = Math.max(start, num(tr.ended_at ?? now, now + 60));
+        const totalN = cleanAttempts.length;
+        const points = pubPoints + privPoints;
+        const gradeScore = Number(((100 * points) / totalN).toFixed(2));
+        const pctOf = (p, t) => (t > 0 ? Number(((100 * p) / t).toFixed(2)) : null);
+        const publicScore = pctOf(pubPoints, pubTotal);
+        const privateScore = pctOf(privPoints, privTotal);
+        const permutedScore = pctOf(permPoints, permTotal);
+        const dynamicScore = pctOf(dynPoints, dynTotal);
+        const multiturnScore = pctOf(mtPoints, mtTotal);
+        const singleScore = pctOf(singlePoints, singleTotal);
+
+        const flags = [];
+        if (
+          publicScore != null &&
+          privateScore != null &&
+          publicScore >= 60 &&
+          publicScore - privateScore >= 35
+        ) {
+          flags.push("suspected_lookup");
+        }
+        if (
+          publicScore != null &&
+          dynamicScore != null &&
+          publicScore >= 60 &&
+          publicScore - dynamicScore >= 40
+        ) {
+          flags.push("dynamic_drop");
+        }
+        if (
+          multiturnScore != null &&
+          singleScore != null &&
+          singleScore >= 70 &&
+          multiturnScore === 0
+        ) {
+          flags.push("context_truncation_suspect");
+        }
+        if (!user.is_admin && abandonStats.abandoned_24h >= ABANDON_WARN_24H) {
+          flags.push("high_abandon");
+        }
+
+        const avg = (arr) =>
+          arr.length ? arr.reduce((a, x) => a + x, 0) / arr.length : null;
+        const avgTtft = ttfts.length ? Math.round(avg(ttfts)) : null;
+        const avgLat = lats.length ? Math.round(avg(lats)) : null;
+        const avgTps = tpsList.length ? Number(avg(tpsList).toFixed(2)) : null;
+        const avgOutTokens = outTokList.length ? Math.round(avg(outTokList)) : null;
+        const reportedModel = [...repModels].join(", ").slice(0, 120) || null;
+        const resultTree = await buildMerkleTree(resultLeaves);
+        const recordId = effortVal ? `st-${sessionId}-${effortVal}` : `st-${sessionId}`;
+
+        const baseTargetModel = publishOfficial && b.target_model ? text(b.target_model) : sess.model;
+        const modelWithEffort = formatModelWithEffort(baseTargetModel, effortVal || "default");
+        const editionVal = publishOfficial && b.edition ? text(b.edition) : sess.edition;
+        const labelVal = publishOfficial
+          ? text(b.subscription_label || sess.station_name || "官方 API 实测")
+          : sess.station_name;
+
+        return {
+          recordId,
+          effortVal,
+          effKey,
+          mappingMode,
+          editionVal,
+          modelWithEffort,
+          labelVal,
+          start,
+          end,
+          gradeScore,
+          publicScore,
+          privateScore,
+          permutedScore,
+          dynamicScore,
+          multiturnScore,
+          pubTotal,
+          privTotal,
+          permTotal,
+          dynTotal,
+          mtTotal,
+          totalN,
+          passed,
+          truncations,
+          anomalies,
+          failures,
+          knownTokens: usageCount ? knownTokens : null,
+          usageCount,
+          avgTtft,
+          avgLat,
+          avgTps,
+          avgOutTokens,
+          reportedModel,
+          cleanAttempts,
+          resultLeaves,
+          resultRoot: resultTree.root,
+          flags,
+        };
+      };
+
+      const gradedRuns = [];
+      for (const tr of incomingRuns) {
+        gradedRuns.push(await gradeTierRun(tr));
+      }
+
+      // Cross-tier silent downgrade detection on same question set (e.g. low vs high/xhigh/max)
+      const orderedTierRuns = gradedRuns
+        .filter((r) => r.effortVal && EFFORT_TIERS.includes(r.effortVal))
+        .sort((a, b2) => EFFORT_TIERS.indexOf(a.effortVal) - EFFORT_TIERS.indexOf(b2.effortVal));
+      let tierNoScalingSuspect = false;
+      let tierOutRatio = null;
+      let tierLatRatio = null;
+      if (orderedTierRuns.length >= 2) {
+        const lowRun = orderedTierRuns[0];
+        const highRun = orderedTierRuns.at(-1);
+        const spanSteps =
+          EFFORT_TIERS.indexOf(highRun.effortVal) - EFFORT_TIERS.indexOf(lowRun.effortVal);
+        if (lowRun.avgOutTokens != null && highRun.avgOutTokens != null) {
+          tierOutRatio = Number((highRun.avgOutTokens / Math.max(1, lowRun.avgOutTokens)).toFixed(2));
+        }
+        if (lowRun.avgLat != null && highRun.avgLat != null) {
+          tierLatRatio = Number((highRun.avgLat / Math.max(1, lowRun.avgLat)).toFixed(2));
+        }
+        if (
+          spanSteps >= 2 &&
+          lowRun.avgOutTokens != null &&
+          highRun.avgOutTokens != null &&
+          lowRun.avgOutTokens < 800 &&
+          tierOutRatio < 1.15 &&
+          lowRun.avgLat != null &&
+          highRun.avgLat != null &&
+          tierLatRatio < 1.15
+        ) {
+          tierNoScalingSuspect = true;
+          highRun.flags.push("tier_no_scaling_suspect");
+        }
+      }
 
       const ipHash = user.is_admin ? null : (await hash(`ip:${ip}`)).slice(0, 16);
       if (!user.is_admin) {
@@ -1499,15 +1605,8 @@ export async function api(req, env) {
         );
       }
 
-      const officialEdition = publishOfficial && b.edition ? text(b.edition) : sess.edition;
-      const officialModel = publishOfficial && b.target_model ? text(b.target_model) : sess.model;
-      const officialLabel = publishOfficial
-        ? text(b.subscription_label || sess.station_name || "官方 API 实测")
-        : sess.station_name;
-      const promotedId = publishOfficial ? `official:${recordId}` : null;
       const finalStatus = publishOfficial ? "approved" : "pending";
       const reviewedAt = publishOfficial ? now : null;
-
       const submitBatch = [
         query(
           "UPDATE quiz_sessions SET submitted_at=? WHERE session_id=? AND submitted_at IS NULL",
@@ -1515,129 +1614,188 @@ export async function api(req, env) {
           sessionId,
         ),
       ];
-      if (publishOfficial) {
+
+      const publicResults = [];
+      for (const r of gradedRuns) {
+        const antiCheatFlag = r.flags.some((f) =>
+          ["suspected_lookup", "dynamic_drop", "context_truncation_suspect", "tier_no_scaling_suspect"].includes(f),
+        )
+          ? "suspected_cheating"
+          : r.flags.includes("high_abandon")
+            ? "high_abandon"
+            : r.privTotal === 0
+              ? "no_private"
+              : "normal";
+        const antiCheatDetail = {
+          session_merkle_root: sess.merkle_root || null,
+          result_merkle_root: r.resultRoot,
+          result_leaves: r.resultLeaves,
+          effort: r.effortVal || "default",
+          mapping_mode: r.mappingMode,
+          probe_scores: {
+            public: r.publicScore,
+            private: r.privateScore,
+            permuted: r.permutedScore,
+            dynamic: r.dynamicScore,
+            multiturn: r.multiturnScore,
+          },
+          probe_counts: {
+            public: r.pubTotal,
+            private: r.privTotal,
+            permuted: r.permTotal,
+            dynamic: r.dynTotal,
+            multiturn: r.mtTotal,
+          },
+          abandon_stats: abandonStats,
+          flags: r.flags,
+        };
+        const promotedId = publishOfficial ? `official:${r.recordId}` : null;
+        if (publishOfficial) {
+          submitBatch.push(
+            query(
+              "INSERT OR IGNORE INTO suites VALUES(?,?,?,?,?)",
+              r.editionVal,
+              r.modelWithEffort,
+              sess.protocol || "chat",
+              "v1",
+              "Global",
+            ),
+            query("INSERT INTO imports VALUES (?)", promotedId),
+            query(
+              "INSERT INTO manual_baselines VALUES(NULL,?,?,?,?,?,?,?)",
+              r.editionVal,
+              r.modelWithEffort,
+              r.labelVal,
+              r.start,
+              r.end,
+              r.gradeScore,
+              now,
+            ),
+          );
+        }
         submitBatch.push(
           query(
-            "INSERT OR IGNORE INTO suites VALUES(?,?,?,?,?)",
-            officialEdition,
-            officialModel,
-            sess.protocol || "chat",
-            "v1",
-            "Global",
-          ),
-          query("INSERT INTO imports VALUES (?)", promotedId),
-          query(
-            "INSERT INTO manual_baselines VALUES(NULL,?,?,?,?,?,?,?)",
-            officialEdition,
-            officialModel,
-            officialLabel,
-            start,
-            end,
-            gradeScore,
+            `INSERT INTO self_tests(id,session_id,effort,user_id,submitter_ip_hash,station_id,station_name,base_url,protocol,edition,requested_model,reported_model,suite_name,started_at,ended_at,score,public_score,private_score,private_total,anti_cheat_flag,merkle_root,anti_cheat_json,samples_total,samples_passed,requests,truncations,anomalies,failures,known_tokens,usage_count,avg_ttft_ms,avg_latency_ms,avg_tps,attempts_json,status,reviewed_at,promoted_task_id,created_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            r.recordId,
+            sessionId,
+            r.effortVal,
+            user.id,
+            ipHash,
+            publishOfficial ? null : sess.station_id,
+            r.labelVal,
+            sess.base_url,
+            sess.protocol,
+            r.editionVal,
+            r.modelWithEffort,
+            r.reportedModel,
+            suiteName,
+            r.start,
+            r.end,
+            r.gradeScore,
+            r.publicScore,
+            r.privateScore,
+            r.privTotal,
+            antiCheatFlag,
+            r.resultRoot,
+            JSON.stringify(antiCheatDetail),
+            r.totalN,
+            r.passed,
+            r.totalN,
+            r.truncations,
+            r.anomalies,
+            r.failures,
+            r.knownTokens,
+            r.usageCount,
+            r.avgTtft,
+            r.avgLat,
+            r.avgTps,
+            JSON.stringify(r.cleanAttempts),
+            finalStatus,
+            reviewedAt,
+            promotedId,
             now,
           ),
         );
+
+        publicResults.push({
+          id: r.recordId,
+          effort: r.effortVal || "default",
+          mapping_mode: r.mappingMode,
+          status: finalStatus,
+          merkle_root: r.resultRoot,
+          ...(publishOfficial
+            ? {
+                official: {
+                  edition: r.editionVal,
+                  model: r.modelWithEffort,
+                  subscription_label: r.labelVal,
+                  started_at: r.start,
+                  ended_at: r.end,
+                  score: r.gradeScore,
+                },
+              }
+            : {}),
+          record: {
+            id: r.recordId,
+            session_id: sessionId,
+            effort: r.effortVal || "default",
+            merkle_root: r.resultRoot,
+            submitter_name: user.username,
+            station_id: publishOfficial ? null : sess.station_id,
+            station_name: r.labelVal,
+            base_url: sess.base_url,
+            protocol: sess.protocol,
+            edition: r.editionVal,
+            requested_model: r.modelWithEffort,
+            reported_model: r.reportedModel,
+            suite_name: suiteName,
+            started_at: r.start,
+            ended_at: r.end,
+            score: r.gradeScore,
+            samples_total: r.totalN,
+            samples_passed: r.passed,
+            requests: r.totalN,
+            truncations: r.truncations,
+            anomalies: r.anomalies,
+            failures: r.failures,
+            known_tokens: r.knownTokens,
+            usage_count: r.usageCount,
+            avg_ttft_ms: r.avgTtft,
+            avg_latency_ms: r.avgLat,
+            avg_tps: r.avgTps,
+            avg_output_tokens: r.avgOutTokens,
+            status: finalStatus,
+            promoted_task_id: promotedId,
+            attempts: r.cleanAttempts,
+          },
+        });
       }
-      submitBatch.push(
-        query(
-          `INSERT INTO self_tests(id,session_id,user_id,submitter_ip_hash,station_id,station_name,base_url,protocol,edition,requested_model,reported_model,suite_name,started_at,ended_at,score,public_score,private_score,private_total,anti_cheat_flag,merkle_root,anti_cheat_json,samples_total,samples_passed,requests,truncations,anomalies,failures,known_tokens,usage_count,avg_ttft_ms,avg_latency_ms,avg_tps,attempts_json,status,reviewed_at,promoted_task_id,created_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          recordId,
-          sessionId,
-          user.id,
-          ipHash,
-          publishOfficial ? null : sess.station_id,
-          officialLabel,
-          sess.base_url,
-          sess.protocol,
-          officialEdition,
-          officialModel,
-          reportedModel,
-          suiteName,
-          start,
-          end,
-          gradeScore,
-          publicScore,
-          privateScore,
-          privTotal,
-          antiCheatFlag,
-          resultTree.root,
-          JSON.stringify(antiCheatDetail),
-          totalN,
-          passed,
-          totalN,
-          truncations,
-          anomalies,
-          failures,
-          usageCount ? knownTokens : null,
-          usageCount,
-          avgTtft,
-          avgLat,
-          avgTps,
-          JSON.stringify(cleanAttempts),
-          finalStatus,
-          reviewedAt,
-          promotedId,
-          now,
-        ),
-      );
+
       await db.batch(submitBatch);
       const updatedQuota = user.is_admin
         ? { daily_used: 0, daily_limit: null, daily_remaining: null }
         : await getUserQuota(user.id);
 
-      // Note: Do NOT disclose which questions were private/dynamic or private_score to the submitter (anti-probing);
-      // only expose the Merkle commitment root publicly; Admin Review Queue sees full anti_cheat_detail!
+      const primary = publicResults[0];
       return json({
         ok: true,
-        id: recordId,
+        multi_tier: isMultiTier && publicResults.length > 1,
+        id: primary.id,
         status: finalStatus,
-        merkle_root: resultTree.root,
+        merkle_root: primary.merkle_root,
         session_merkle_root: sess.merkle_root || null,
         published_official: publishOfficial,
-        ...(publishOfficial
-          ? {
-              official: {
-                edition: officialEdition,
-                model: officialModel,
-                subscription_label: officialLabel,
-                started_at: start,
-                ended_at: end,
-                score: gradeScore,
-              },
-            }
-          : {}),
+        ...(primary.official ? { official: primary.official } : {}),
         quota: updatedQuota,
-        record: {
-          id: recordId,
-          session_id: sessionId,
-          merkle_root: resultTree.root,
-          submitter_name: user.username,
-          station_id: publishOfficial ? null : sess.station_id,
-          station_name: officialLabel,
-          base_url: sess.base_url,
-          protocol: sess.protocol,
-          edition: officialEdition,
-          requested_model: officialModel,
-          reported_model: reportedModel,
-          suite_name: suiteName,
-          started_at: start,
-          ended_at: end,
-          score: gradeScore,
-          samples_total: totalN,
-          samples_passed: passed,
-          requests: totalN,
-          truncations,
-          anomalies,
-          failures,
-          known_tokens: usageCount ? knownTokens : null,
-          usage_count: usageCount,
-          avg_ttft_ms: avgTtft,
-          avg_latency_ms: avgLat,
-          avg_tps: avgTps,
-          status: finalStatus,
-          promoted_task_id: promotedId,
-          attempts: cleanAttempts,
+        record: primary.record,
+        results: publicResults,
+        tier_comparison: {
+          same_question_set: true,
+          tiers_tested: publicResults.map((x) => x.effort),
+          tier_no_scaling_suspect: tierNoScalingSuspect,
+          out_ratio: tierOutRatio,
+          latency_ratio: tierLatRatio,
         },
       });
     }
@@ -1699,7 +1857,7 @@ export async function api(req, env) {
       }
 
       const id = text(b.id);
-      const baseUrl = canonical(b.base_url);
+      const baseUrl = canonicalSelfTestUrl(b.base_url);
       const protocol = text(b.protocol);
       check(["chat", "responses", "anthropic"].includes(protocol), "协议类型无效");
       const reqModel = text(b.requested_model);

@@ -13,16 +13,18 @@ export const ABANDON_WARN_24H = 2;
 export const ABANDON_LOCK_24H = 3;
 
 /**
- * Dynamic submission deadline based on question count (10–50 questions):
- * Base 180s + 45s per question, clamped to [600s (10 min), 2400s (40 min)].
- * - 10 questions -> 630s (10.5 min)
- * - 20 questions -> 1080s (18 min)
- * - 30 questions -> 1530s (25.5 min)
- * - 50 questions -> 2400s (40 min)
+ * Dynamic submission deadline based on question count (10–50) and tier count (1–5):
+ * Base 180s + 45s per (question * tier), clamped to [600s, 2400s (single-tier) or 3600s (multi-tier)].
+ * - 10 questions x 1 tier -> 630s (10.5 min)
+ * - 20 questions x 1 tier -> 1080s (18 min)
+ * - 50 questions x 1 tier -> 2400s (40 min)
+ * - 10 questions x 3 tiers -> 1530s (25.5 min)
  */
-export function computeSessionDeadlineSec(questionCount) {
+export function computeSessionDeadlineSec(questionCount, tierCount = 1) {
   const n = Math.max(QUIZ_MIN_COUNT, Number(questionCount) || QUIZ_MIN_COUNT);
-  return Math.min(2400, Math.max(600, n * 45 + 180));
+  const tiers = Math.max(1, Math.min(5, Number(tierCount) || 1));
+  const maxCap = tiers > 1 ? 3600 : 2400;
+  return Math.min(maxCap, Math.max(600, n * tiers * 45 + 180));
 }
 
 export async function sha256Hex(str) {

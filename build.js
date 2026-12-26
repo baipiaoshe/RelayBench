@@ -1,10 +1,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 const read = (name) => readFileSync("src/" + name, "utf8");
+const effortSrc = read("effort.js").replace(/^export\s+/gm, "");
 const html = read("index.html")
   .replace("/*style*/", () => read("style.css"))
-  .replace("/*app*/", () => read("app.js"));
+  .replace("/*app*/", () => `${effortSrc}\n${read("app.js")}`);
 const csp =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 const htmlHeaders = {
   "content-type": "text/html;charset=utf-8",
   "referrer-policy": "no-referrer",

@@ -254,6 +254,146 @@ if (demo) {
         .run();
     }
   }
+
+  // Seed multi-tier intelligence variants for Model Alpha (low / medium / high / xhigh)
+  // so users immediately see ModelDial-style collapsible effort-tier rows in demo mode
+  // without altering Model Alpha's default 14-point or Model Gamma's 9-point smoke.js invariants.
+  const alphaTierSpecs = [
+    {
+      effort: "low",
+      dims: { gsm8k: 84, mmlu: 82, ceval: 79, arc: 83, ifeval: 78 },
+      offDims: { gsm8k: 86, mmlu: 84, ceval: 81, arc: 85, ifeval: 80 },
+      outBase: 1150,
+    },
+    {
+      effort: "medium",
+      dims: { gsm8k: 90, mmlu: 87, ceval: 84, arc: 89, ifeval: 83 },
+      offDims: { gsm8k: 92, mmlu: 88, ceval: 86, arc: 90, ifeval: 85 },
+      outBase: 2050,
+    },
+    {
+      effort: "high",
+      dims: { gsm8k: 94, mmlu: 90, ceval: 87, arc: 93, ifeval: 86 },
+      offDims: { gsm8k: 96, mmlu: 91, ceval: 89, arc: 94, ifeval: 88 },
+      outBase: 3300,
+    },
+    {
+      effort: "xhigh",
+      dims: { gsm8k: 96, mmlu: 91, ceval: 86, arc: 95, ifeval: 84 },
+      offDims: { gsm8k: 97, mmlu: 92, ceval: 88, arc: 96, ifeval: 86 },
+      outBase: 4850,
+    },
+  ];
+  for (const [ti, spec] of alphaTierSpecs.entries()) {
+    const tierModel = `Model Alpha~${spec.effort}`;
+    await send({
+      type: "suite",
+      edition,
+      model: tierModel,
+      samples,
+      protocol: "chat",
+      region: "US",
+      version: "v1",
+    });
+    const end = Math.floor(Date.now() / 1000) - 3600 + ti * 30;
+    const start = end - 600;
+    const offAvg = Object.values(spec.offDims).reduce((a, b) => a + b, 0) / 5;
+    await send({
+      type: "official",
+      edition,
+      model: tierModel,
+      samples,
+      label: "官方 API 实测",
+      id: `ref-alpha-tier-${spec.effort}`,
+      start,
+      end,
+      score: Number(offAvg.toFixed(2)),
+    });
+    for (let i = 1; i <= 6; i++) {
+      await send({
+        type: "run",
+        id: `run-tier-${i}-${spec.effort}`,
+        edition,
+        model: tierModel,
+        samples,
+        station: i,
+        start,
+        end,
+        attempts: samples.map((sample, n) => {
+          const ds = evalAxes[Math.floor(n / 10)];
+          const dimBase = spec.dims[ds];
+          const stationDelta = -i * 1.6 + (ds === "ifeval" && i >= 4 ? -4.5 : 0);
+          const rawScore = (dimBase + stationDelta + Math.sin(ti * 2.1 + i + n) * 2.4) / 100;
+          return {
+            sample,
+            time: start + n * 10,
+            input: 310 + n,
+            output: spec.outBase + i * 55 + n * 8,
+            finish_reason:
+              n === 0 && i > 2 && spec.effort === "xhigh"
+                ? "length"
+                : n === 1 && i > 4
+                  ? "unknown"
+                  : "stop",
+            error: n === 2 && i > 3 ? "timeout" : null,
+            score: Math.max(0.18, Math.min(1, Number(rawScore.toFixed(4)))),
+          };
+        }),
+      });
+    }
+    const offAttempts = samples.map((sample, n) => {
+      const ds = evalAxes[Math.floor(n / 10)];
+      return {
+        sample,
+        dataset: ds,
+        outcome: "ok",
+        finish_reason: "stop",
+        score: Number((spec.offDims[ds] / 100).toFixed(4)),
+        ttft_ms: 420 + ti * 140 + (n % 5) * 30,
+        latency_ms: 1700 + ti * 850 + (n % 7) * 120,
+        input: 290 + n,
+        output: Math.round(spec.outBase * 0.85) + n * 5,
+        total: Math.round(spec.outBase * 0.85) + 290 + n * 6,
+      };
+    });
+    const offId = `st-demo-official-tier-${spec.effort}`;
+    DB.prepare(
+      `INSERT INTO self_tests(id,session_id,effort,user_id,submitter_ip_hash,station_id,station_name,base_url,protocol,edition,requested_model,reported_model,suite_name,started_at,ended_at,score,public_score,private_score,private_total,anti_cheat_flag,samples_total,samples_passed,requests,truncations,anomalies,failures,known_tokens,usage_count,avg_ttft_ms,avg_latency_ms,avg_tps,attempts_json,status,reviewed_at,promoted_task_id,created_at)
+       VALUES(?,NULL,?,NULL,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,NULL,0,'no_private',?,?,?,?,?,?,?,?,?,?,?,?,'approved',?,?,?)`,
+    )
+      .bind(
+        offId,
+        spec.effort,
+        "官方 API 实测",
+        "https://api.official.example/v1",
+        "chat",
+        edition,
+        tierModel,
+        tierModel,
+        evalAxes.join(","),
+        start,
+        end,
+        Number(offAvg.toFixed(2)),
+        Number(offAvg.toFixed(2)),
+        offAttempts.length,
+        offAttempts.filter((a) => a.score >= 0.85).length,
+        offAttempts.length,
+        0,
+        0,
+        0,
+        offAttempts.reduce((a, x) => a + x.total, 0),
+        offAttempts.length,
+        460 + ti * 140,
+        1900 + ti * 850,
+        92.5,
+        JSON.stringify(offAttempts),
+        end,
+        `official:${offId}`,
+        end,
+      )
+      .run();
+  }
+
   // Pre-seed a demo self-test user account (demo@relaybench.local / demo123456)
   let demoCode = "";
   const prevMail = env.mail;

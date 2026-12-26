@@ -52,6 +52,7 @@ function ensureQuizTables(db) {
       model TEXT NOT NULL,
       datasets_json TEXT NOT NULL,
       sample_ids_json TEXT NOT NULL,
+      efforts_json TEXT,
       merkle_root TEXT,
       created_at INTEGER NOT NULL DEFAULT (unixepoch()),
       expires_at INTEGER NOT NULL,
@@ -59,7 +60,8 @@ function ensureQuizTables(db) {
     );
     CREATE TABLE IF NOT EXISTS self_tests (
       id TEXT PRIMARY KEY NOT NULL,
-      session_id TEXT UNIQUE REFERENCES quiz_sessions(session_id),
+      session_id TEXT REFERENCES quiz_sessions(session_id),
+      effort TEXT,
       user_id INTEGER REFERENCES users(id),
       submitter_ip_hash TEXT,
       station_id INTEGER REFERENCES stations,
@@ -107,10 +109,12 @@ function ensureQuizTables(db) {
 
   const qsCols = new Set(db.prepare("PRAGMA table_info(quiz_sessions)").all().map((r) => r.name));
   if (!qsCols.has("user_id")) db.exec("ALTER TABLE quiz_sessions ADD COLUMN user_id INTEGER");
+  if (!qsCols.has("efforts_json")) db.exec("ALTER TABLE quiz_sessions ADD COLUMN efforts_json TEXT");
   if (!qsCols.has("merkle_root")) db.exec("ALTER TABLE quiz_sessions ADD COLUMN merkle_root TEXT");
 
   const stCols = new Set(db.prepare("PRAGMA table_info(self_tests)").all().map((r) => r.name));
   if (!stCols.has("session_id")) db.exec("ALTER TABLE self_tests ADD COLUMN session_id TEXT");
+  if (!stCols.has("effort")) db.exec("ALTER TABLE self_tests ADD COLUMN effort TEXT");
   if (!stCols.has("user_id")) db.exec("ALTER TABLE self_tests ADD COLUMN user_id INTEGER");
   if (!stCols.has("submitter_ip_hash"))
     db.exec("ALTER TABLE self_tests ADD COLUMN submitter_ip_hash TEXT");
@@ -130,6 +134,76 @@ function ensureQuizTables(db) {
   if (!stCols.has("reviewed_at")) db.exec("ALTER TABLE self_tests ADD COLUMN reviewed_at INTEGER");
   if (!stCols.has("promoted_task_id"))
     db.exec("ALTER TABLE self_tests ADD COLUMN promoted_task_id TEXT");
+
+  // Lossless upgrade for existing SQLite files where self_tests.session_id had UNIQUE constraint
+  const stIndexes = db.prepare("PRAGMA index_list(self_tests)").all();
+  const hasUniqueSessionId = stIndexes.some((idx) => {
+    if (!idx.unique) return false;
+    const cols = db.prepare(`PRAGMA index_info("${idx.name.replace(/"/g, '""')}")`).all();
+    return cols.length === 1 && cols[0].name === "session_id";
+  });
+  if (hasUniqueSessionId) {
+    const colList = db
+      .prepare("PRAGMA table_info(self_tests)")
+      .all()
+      .map((c) => c.name);
+    const colsCsv = colList.join(",");
+    db.exec("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;");
+    try {
+      db.exec(`
+        CREATE TABLE self_tests_v2 (
+          id TEXT PRIMARY KEY NOT NULL,
+          session_id TEXT REFERENCES quiz_sessions(session_id),
+          effort TEXT,
+          user_id INTEGER REFERENCES users(id),
+          submitter_ip_hash TEXT,
+          station_id INTEGER REFERENCES stations,
+          station_name TEXT NOT NULL,
+          base_url TEXT NOT NULL,
+          protocol TEXT NOT NULL CHECK(protocol IN ('chat','responses','anthropic')),
+          edition TEXT,
+          requested_model TEXT NOT NULL,
+          reported_model TEXT,
+          suite_name TEXT NOT NULL DEFAULT 'self-test',
+          started_at INTEGER NOT NULL,
+          ended_at INTEGER NOT NULL,
+          score REAL NOT NULL CHECK(score BETWEEN 0 AND 100),
+          public_score REAL CHECK(public_score BETWEEN 0 AND 100),
+          private_score REAL CHECK(private_score BETWEEN 0 AND 100),
+          private_total INTEGER NOT NULL DEFAULT 0 CHECK(private_total >= 0),
+          anti_cheat_flag TEXT NOT NULL DEFAULT 'normal' CHECK(anti_cheat_flag IN ('normal','suspected_cheating','high_abandon','no_private')),
+          merkle_root TEXT,
+          anti_cheat_json TEXT,
+          samples_total INTEGER NOT NULL CHECK(samples_total BETWEEN 1 AND 100),
+          samples_passed INTEGER NOT NULL CHECK(samples_passed BETWEEN 0 AND 100),
+          requests INTEGER NOT NULL DEFAULT 1 CHECK(requests BETWEEN 1 AND 300),
+          truncations INTEGER NOT NULL DEFAULT 0 CHECK(truncations >= 0),
+          anomalies INTEGER NOT NULL DEFAULT 0 CHECK(anomalies >= 0),
+          failures INTEGER NOT NULL DEFAULT 0 CHECK(failures >= 0),
+          known_tokens INTEGER CHECK(known_tokens >= 0),
+          usage_count INTEGER NOT NULL DEFAULT 0 CHECK(usage_count >= 0),
+          avg_ttft_ms INTEGER CHECK(avg_ttft_ms >= 0),
+          avg_latency_ms INTEGER CHECK(avg_latency_ms >= 0),
+          avg_tps REAL CHECK(avg_tps >= 0),
+          attempts_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+          reviewed_at INTEGER,
+          promoted_task_id TEXT,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          CHECK(ended_at >= started_at)
+        );
+        INSERT INTO self_tests_v2(${colsCsv}) SELECT ${colsCsv} FROM self_tests;
+        DROP TABLE self_tests;
+        ALTER TABLE self_tests_v2 RENAME TO self_tests;
+        COMMIT;
+      `);
+    } catch (err) {
+      db.exec("ROLLBACK;");
+      throw err;
+    } finally {
+      db.exec("PRAGMA foreign_keys = ON;");
+    }
+  }
 }
 
 function importBankFile(db, filePath, defaultVisibility) {

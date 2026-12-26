@@ -156,15 +156,18 @@ CREATE TABLE quiz_sessions (
   model TEXT NOT NULL,
   datasets_json TEXT NOT NULL,
   sample_ids_json TEXT NOT NULL,
+  efforts_json TEXT,
   merkle_root TEXT,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   expires_at INTEGER NOT NULL,
   submitted_at INTEGER
 );
 -- 前端自测脱敏记录（盲评后丢弃正文，先入 pending 待审队列，审核通过后公开或并入主榜）
+-- 注：多档同题测试时同一次 session_id 可对应多条不同 effort 记录，防重放由 quiz_sessions.submitted_at 与 id 主键保证
 CREATE TABLE self_tests (
   id TEXT PRIMARY KEY NOT NULL,
-  session_id TEXT UNIQUE REFERENCES quiz_sessions(session_id),
+  session_id TEXT REFERENCES quiz_sessions(session_id),
+  effort TEXT,
   user_id INTEGER REFERENCES users(id),
   submitter_ip_hash TEXT,
   station_id INTEGER REFERENCES stations,

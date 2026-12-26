@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { database } from "./db.js";
 import { api } from "./src/api.js";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 test("验证、审核、导入、重试统计、基准隔离和重复保护", async () => {
   let code;
   const env = {
@@ -659,4 +659,243 @@ test("验证、审核、导入、重试统计、基准隔离和重复保护", as
   // Normal user STILL blocked on exhausted IP (admin did not unlock user or bypass isolation)
   assert.ok(lastAdminSession);
   await send("quiz/start", { station_id: 1, model: "Model A", count: 10 }, 429, "", u1Headers);
+
+  // Self-test allows HTTP URLs (local loopback, LAN IP, or explicit HTTP domain) even without localDemo,
+  // while public station directory /apply remains strictly HTTPS-only.
+  const localHttpStart = await send("quiz/start", {
+    station_name: "Local Proxy",
+    base_url: "http://127.0.0.1:8317/v1",
+    protocol: "chat",
+    edition: "Standard 01",
+    model: "gemini-4-hydrogen",
+    count: 10,
+  });
+  assert.equal(localHttpStart.base_url, "http://127.0.0.1:8317/v1");
+  const lanHttpStart = await send("quiz/start", {
+    station_name: "LAN Proxy",
+    base_url: "http://192.168.1.25:8080/v1/",
+    protocol: "chat",
+    edition: "Standard 01",
+    model: "gemini-4-hydrogen",
+    count: 10,
+  });
+  assert.equal(lanHttpStart.base_url, "http://192.168.1.25:8080/v1");
+  const domainHttpStart = await send("quiz/start", {
+    station_name: "Plain HTTP Domain",
+    base_url: "http://relay.example.com/v1",
+    protocol: "chat",
+    edition: "Standard 01",
+    model: "gemini-4-hydrogen",
+    count: 10,
+  });
+  assert.equal(domainHttpStart.base_url, "http://relay.example.com/v1");
+  // Reject non-HTTP protocols and endpoint suffixes
+  await send(
+    "quiz/start",
+    {
+      station_name: "Bad",
+      base_url: "http://127.0.0.1:8317/v1/chat/completions",
+      model: "Model A",
+      count: 10,
+    },
+    400,
+  );
+
+  // ── Multi-tier same-question paired evaluation & silent downgrade detection ──
+  const mtStart = await send("quiz/start", {
+    station_id: 1,
+    station_name: "MultiTier Relay",
+    base_url: "https://relay.example.com/v1",
+    protocol: "chat",
+    edition: "Standard 01",
+    model: "gemini-4-hydrogen",
+    count: 10,
+    efforts: ["high", "low", "medium"],
+    datasets: ["gsm8k", "mmlu", "ceval", "arc"],
+  });
+  assert.deepEqual(mtStart.efforts, ["low", "medium", "high"]);
+  assert.equal(mtStart.questions.length, 10);
+  // Scaled deadline for 10 questions x 3 tiers: 10*3*45 + 180 = 1530s
+  assert.equal(mtStart.deadline_sec, 1530);
+
+  const flatSubs = mtStart.questions.map((q) => ({
+    sample_id: q.sample_id,
+    response_text: "A",
+    finish_reason: "stop",
+    latency_ms: 420,
+    ttft_ms: 120,
+    input: 80,
+    output: 90,
+    total: 170,
+    reported_model: "gemini-4-hydrogen",
+  }));
+
+  const mtSubmit = await send("quiz/submit", {
+    session_id: mtStart.session_id,
+    started_at: 2_000_000,
+    ended_at: 2_000_120,
+    tier_runs: [
+      { effort: "low", mapping_mode: "param", submissions: flatSubs },
+      { effort: "medium", mapping_mode: "param", submissions: flatSubs },
+      { effort: "high", mapping_mode: "param", submissions: flatSubs },
+    ],
+  });
+  assert.equal(mtSubmit.ok, true);
+  assert.equal(mtSubmit.multi_tier, true);
+  assert.equal(mtSubmit.results.length, 3);
+  assert.deepEqual(
+    mtSubmit.results.map((r) => r.record.requested_model),
+    ["gemini-4-hydrogen~low", "gemini-4-hydrogen~medium", "gemini-4-hydrogen~high"],
+  );
+  assert.deepEqual(
+    mtSubmit.results.map((r) => r.effort),
+    ["low", "medium", "high"],
+  );
+  assert.equal(mtSubmit.tier_comparison?.tier_no_scaling_suspect, true);
+  assert.equal(mtSubmit.tier_comparison?.out_ratio, 1);
+  assert.equal(mtSubmit.tier_comparison?.latency_ratio, 1);
+  const adminAfterMt = await send("admin/selftests", { page: 1, page_size: 20 });
+  const highRec = adminAfterMt.items.find((x) => x.id === mtSubmit.results[2].id);
+  assert.ok(highRec?.anti_cheat?.flags?.includes("tier_no_scaling_suspect"));
+
+  // Replay protection still blocks a second submission of the same multi-tier session
+  await send(
+    "quiz/submit",
+    {
+      session_id: mtStart.session_id,
+      tier_runs: [{ effort: "low", submissions: flatSubs }],
+    },
+    409,
+  );
+
+  // Official multi-tier self-test publishes all tiers to manual_baselines with distinct model~effort keys
+  const offBeforeMt = (await send("data")).official.length;
+  const offMtStart = await send("quiz/start", {
+    as_official: true,
+    station_name: "Google 官方直连",
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+    protocol: "chat",
+    edition: "Standard 01",
+    model: "gemini-4-neon",
+    count: 10,
+    efforts: ["low", "xhigh"],
+    datasets: ["gsm8k", "mmlu", "ceval", "arc"],
+  });
+  const offMtSubmit = await send("quiz/submit", {
+    session_id: offMtStart.session_id,
+    publish_official: true,
+    subscription_label: "Google 官方直连",
+    edition: "Standard 01",
+    target_model: "gemini-4-neon",
+    tier_runs: [
+      {
+        effort: "low",
+        mapping_mode: "param",
+        submissions: offMtStart.questions.map((q) => ({
+          sample_id: q.sample_id,
+          response_text: "A",
+          finish_reason: "stop",
+          latency_ms: 400,
+          output: 120,
+          total: 200,
+        })),
+      },
+      {
+        effort: "xhigh",
+        mapping_mode: "param",
+        submissions: offMtStart.questions.map((q) => ({
+          sample_id: q.sample_id,
+          response_text: "A",
+          finish_reason: "stop",
+          latency_ms: 2800,
+          output: 1600,
+          total: 1700,
+        })),
+      },
+    ],
+  });
+  assert.equal(offMtSubmit.published_official, true);
+  assert.equal(offMtSubmit.tier_comparison?.tier_no_scaling_suspect, false);
+  const offListAfter = (await send("data")).official;
+  assert.equal(offListAfter.length, offBeforeMt + 2);
+  assert.ok(offListAfter.some((o) => o.model === "gemini-4-neon~low"));
+  assert.ok(offListAfter.some((o) => o.model === "gemini-4-neon~xhigh"));
+
+  // Legacy SQLite table migration: drop UNIQUE(session_id) losslessly while preserving existing rows
+  const { DatabaseSync } = await import("node:sqlite");
+  const legacyPath = `/tmp/rb-legacy-mig-${Date.now()}.sqlite`;
+  const rawLegacy = new DatabaseSync(legacyPath);
+  rawLegacy.exec(`
+    CREATE TABLE stations (id INTEGER PRIMARY KEY);
+    CREATE TABLE self_tests (
+      id TEXT PRIMARY KEY,
+      session_id TEXT UNIQUE,
+      station_id INTEGER,
+      station_name TEXT NOT NULL,
+      base_url TEXT NOT NULL,
+      protocol TEXT NOT NULL,
+      edition TEXT NOT NULL,
+      requested_model TEXT NOT NULL,
+      reported_model TEXT,
+      suite_name TEXT NOT NULL,
+      samples_total INTEGER NOT NULL,
+      samples_passed INTEGER NOT NULL,
+      requests INTEGER NOT NULL,
+      score REAL NOT NULL,
+      truncations INTEGER NOT NULL DEFAULT 0,
+      anomalies INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0,
+      avg_ttft_ms INTEGER,
+      avg_latency_ms INTEGER,
+      avg_tps REAL,
+      started_at INTEGER NOT NULL,
+      ended_at INTEGER NOT NULL,
+      attempts_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      reviewed_at INTEGER,
+      promoted_task_id TEXT,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO self_tests (
+      id, session_id, station_name, base_url, protocol, edition, requested_model,
+      suite_name, samples_total, samples_passed, requests, score, started_at, ended_at, attempts_json, status, created_at
+    ) VALUES (
+      'st-legacy-1', 'sess-legacy', 'Legacy Station', 'https://legacy.example.com/v1', 'chat',
+      'Standard 01', 'gpt-legacy', 'evalscope-blind', 10, 8, 10, 80, 1000, 1010, '[]', 'approved', 1010
+    );
+  `);
+  rawLegacy.close();
+  const migratedDb = database(legacyPath);
+  const existingRow = await migratedDb.prepare("SELECT id, requested_model FROM self_tests WHERE id='st-legacy-1'").first();
+  assert.equal(existingRow?.requested_model, "gpt-legacy");
+  await migratedDb
+    .prepare(
+      `INSERT INTO quiz_sessions (
+        session_id, station_name, base_url, protocol, edition, model, datasets_json, sample_ids_json, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind("sess-shared", "S", "https://s.test/v1", "chat", "E", "m", "[]", "[]", 1000, 2000)
+    .run();
+  // Insert two multi-tier rows sharing the same session_id on the migrated DB
+  await migratedDb
+    .prepare(
+      `INSERT INTO self_tests (
+        id, session_id, station_name, base_url, protocol, edition, requested_model, effort,
+        suite_name, samples_total, samples_passed, requests, score, started_at, ended_at, attempts_json, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind("st-mt-1", "sess-shared", "S", "https://s.test/v1", "chat", "E", "m~low", "low", "evalscope-blind", 10, 8, 10, 80, 1000, 1010, "[]", "pending", 1010)
+    .run();
+  await migratedDb
+    .prepare(
+      `INSERT INTO self_tests (
+        id, session_id, station_name, base_url, protocol, edition, requested_model, effort,
+        suite_name, samples_total, samples_passed, requests, score, started_at, ended_at, attempts_json, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind("st-mt-2", "sess-shared", "S", "https://s.test/v1", "chat", "E", "m~high", "high", "evalscope-blind", 10, 9, 10, 90, 1000, 1020, "[]", "pending", 1020)
+    .run();
+  const sharedCount = await migratedDb.prepare("SELECT COUNT(*) AS c FROM self_tests WHERE session_id='sess-shared'").first();
+  assert.equal(sharedCount.c, 2);
+  rmSync(legacyPath, { force: true });
 });
