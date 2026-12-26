@@ -13,7 +13,121 @@ const $ = (s) => document.querySelector(s),
 
 const LOCAL_ST_KEY = "relaybench_selftest_history";
 const USER_TOKEN_KEY = "relaybench_user_token";
+const ADMIN_PRESET_COOKIE = "relaybench_admin_presets";
 const CMP_COLORS = ["#7492ff", "#22c55e", "#f5a524", "#e879f9"];
+
+function readCookie(name) {
+  const prefix = `${name}=`;
+  for (const part of document.cookie.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      try {
+        return decodeURIComponent(trimmed.slice(prefix.length));
+      } catch {
+        return "";
+      }
+    }
+  }
+  return "";
+}
+
+function writeCookie(name, value, maxAgeSec = 31536000) {
+  const secureFlag = location.protocol === "https:" ? "; Secure" : "";
+  document.cookie = `${name}=${encodeURIComponent(value)}; path=/; max-age=${maxAgeSec}; SameSite=Strict${secureFlag}`;
+}
+
+function sanitizeAdminPreset(raw) {
+  // Allowlist ONLY non-sensitive test parameters; NEVER store API Key or tokens in Cookie!
+  const officialMode = Boolean(raw?.officialMode);
+  const protocol = ["chat", "responses", "anthropic"].includes(raw?.protocol)
+    ? raw.protocol
+    : "chat";
+  const count = Math.max(10, Math.min(50, Number(raw?.count) || 10));
+  const maxTokens = Math.max(32, Math.min(16384, Number(raw?.max_tokens) || 2048));
+  const timeout = Math.max(5, Math.min(120, Number(raw?.timeout) || 45));
+  const stationName = String(raw?.station_name || "").trim().slice(0, 120);
+  const reqModel = String(raw?.requested_model || "").trim().slice(0, 120);
+  const defaultLabel =
+    [stationName || (officialMode ? "官方基准" : "中转站"), reqModel]
+      .filter(Boolean)
+      .join(" · ") || "未命名配置";
+  return {
+    id: String(raw?.id || Math.random().toString(36).slice(2, 10)).slice(0, 16),
+    name: String(raw?.name || defaultLabel).trim().slice(0, 48),
+    officialMode,
+    station_id:
+      officialMode || raw?.station_id == null || raw?.station_id === ""
+        ? null
+        : Number(raw.station_id),
+    station_name: stationName,
+    base_url: String(raw?.base_url || "").trim().slice(0, 200),
+    protocol,
+    requested_model: reqModel,
+    target_model: String(raw?.target_model || "").trim().slice(0, 120),
+    edition: String(raw?.edition || "Standard 01").trim().slice(0, 120),
+    count,
+    max_tokens: maxTokens,
+    timeout,
+    stream: raw?.stream !== false,
+    publish_official: officialMode ? raw?.publish_official !== false : false,
+    saved_at: Number(raw?.saved_at) || Math.floor(Date.now() / 1000),
+  };
+}
+
+function loadAdminPresets() {
+  try {
+    const raw = readCookie(ADMIN_PRESET_COOKIE);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(sanitizeAdminPreset) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAdminPresets(list) {
+  const clean = list.map(sanitizeAdminPreset);
+  if (!clean.length) {
+    writeCookie(ADMIN_PRESET_COOKIE, "", 0);
+    return { count: 0, truncated: false };
+  }
+  let candidate = clean.slice(0, 10);
+  while (
+    candidate.length > 0 &&
+    encodeURIComponent(JSON.stringify(candidate)).length > 3600
+  ) {
+    candidate = candidate.slice(0, candidate.length - 1);
+  }
+  if (!candidate.length) {
+    throw Error("单条配置过长，超出本机 Cookie 容量限制（约 4KB）");
+  }
+  writeCookie(ADMIN_PRESET_COOKIE, JSON.stringify(candidate));
+  return { count: candidate.length, truncated: candidate.length < clean.length };
+}
+
+function upsertAdminPreset(preset) {
+  const clean = sanitizeAdminPreset(preset);
+  const existing = loadAdminPresets().filter(
+    (x) => x.id !== clean.id && x.name !== clean.name,
+  );
+  const res = saveAdminPresets([clean, ...existing]);
+  return { preset: clean, ...res };
+}
+
+async function copyText(str) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(str);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = str;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  ta.remove();
+}
 
 const DATASET_LABELS = {
   gsm8k: "GSM8K 数学",
@@ -214,6 +328,7 @@ function loadLocalSelfTests() {
   }
 }
 function saveLocalSelfTest(record) {
+  if (!currentUser?.is_admin) return;
   const list = loadLocalSelfTests().filter((x) => x.id !== record.id);
   list.unshift(record);
   try {
@@ -222,6 +337,10 @@ function saveLocalSelfTest(record) {
 }
 
 async function loadSelfTests(page = stPage, pageSize = stPageSize) {
+  if (!currentUser?.is_admin) {
+    renderSelfTestHistory();
+    return;
+  }
   stPage = page;
   stPageSize = pageSize;
   const res = await call(
@@ -235,28 +354,34 @@ async function loadSelfTests(page = stPage, pageSize = stPageSize) {
 
 // --- Core Data Loading ---
 async function load() {
-  const [boardData, stData, bank, me] = await Promise.all([
+  const [boardData, bank, me] = await Promise.all([
     call("data"),
-    call(`selftests?page=${stPage}&page_size=${stPageSize}`).catch(() => ({
-      items: [],
-      total: 0,
-      page: 1,
-      page_size: stPageSize,
-      total_pages: 1,
-    })),
     call("quiz/bank").catch(() => ({ total: 0, datasets: [] })),
     call("auth/me").catch(() => ({ user: null })),
   ]);
   data = boardData;
-  communitySelfTests = Array.isArray(stData)
-    ? { items: stData, total: stData.length, page: 1, page_size: stPageSize, total_pages: 1 }
-    : stData;
   if (me?.user) {
     currentUser = me.user;
   } else {
     setUserSession("", null);
   }
   syncAuthBtn();
+  if (currentUser?.is_admin) {
+    const stData = await call(
+      `selftests?page=${stPage}&page_size=${stPageSize}`,
+    ).catch(() => ({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: stPageSize,
+      total_pages: 1,
+    }));
+    communitySelfTests = Array.isArray(stData)
+      ? { items: stData, total: stData.length, page: 1, page_size: stPageSize, total_pages: 1 }
+      : stData;
+  } else {
+    communitySelfTests = { items: [], total: 0, page: 1, page_size: stPageSize, total_pages: 1 };
+  }
   bankInfo = bank && Array.isArray(bank.datasets) ? bank : { total: 0, datasets: [] };
   if ($("#bank-meta")) {
     $("#bank-meta").textContent = bankInfo.total
@@ -2008,7 +2133,25 @@ function openSelfTest(presetStationId = null, opts = {}) {
   const defaultModel = models[0] || "gpt-4o-mini";
   const defaultEdition = edition.value || "Standard 01";
   const isAdminUser = Boolean(currentUser.is_admin);
-  let officialMode = isAdminUser && Boolean(opts.officialMode);
+  const initPreset = isAdminUser && opts.preset ? sanitizeAdminPreset(opts.preset) : null;
+  let officialMode = isAdminUser && Boolean(initPreset ? initPreset.officialMode : opts.officialMode);
+  const savedPresets = isAdminUser ? loadAdminPresets() : [];
+  const initStationId = initPreset ? initPreset.station_id : presetStationId;
+  const initStationName = initPreset
+    ? initPreset.station_name
+    : officialMode
+      ? "官方 API 实测"
+      : "";
+  const initBaseUrl = initPreset ? initPreset.base_url : "";
+  const initProtocol = initPreset ? initPreset.protocol : "chat";
+  const initReqModel = initPreset?.requested_model || defaultModel;
+  const initTargetModel = initPreset?.target_model || defaultModel;
+  const initEdition = initPreset?.edition || defaultEdition;
+  const initCount = initPreset?.count || 10;
+  const initMaxTokens = initPreset?.max_tokens || 2048;
+  const initTimeout = initPreset?.timeout || 45;
+  const initStream = initPreset ? initPreset.stream : true;
+  const initPublishOfficial = initPreset ? initPreset.publish_official : true;
   const quotaExhausted = !isAdminUser && currentUser.daily_remaining <= 0;
 
   show(`
@@ -2019,12 +2162,24 @@ function openSelfTest(presetStationId = null, opts = {}) {
     </div>
     ${
       isAdminUser
-        ? `<div class="bar" style="margin-bottom:10px">
+        ? `<div class="bar" style="margin-bottom:8px;flex-wrap:wrap">
             <span class="sub">测试目标类型：</span>
             <div class="seg-pills" id="st-target-mode">
               <button type="button" data-st-mode="station" class="${!officialMode ? "active" : ""}">中转站自测</button>
               <button type="button" data-st-mode="official" class="${officialMode ? "active" : ""}">官方基准实测</button>
             </div>
+            <span class="push"></span>
+            <select id="st-preset-select" style="max-width:230px;padding:5px 8px;font-size:12px" title="从本机 Cookie 已保存配置中一键填充">
+              <option value="">从本机配置复制填充（${savedPresets.length}）…</option>
+              ${savedPresets
+                .map(
+                  (p) =>
+                    `<option value="${esc(p.id)}" ${initPreset?.id === p.id ? "selected" : ""}>${p.officialMode ? "[官方] " : "[中转] "}${esc(p.name)}</option>`,
+                )
+                .join("")}
+            </select>
+            <button type="button" class="chip-btn" id="st-preset-save">保存配置到 Cookie</button>
+            <button type="button" class="chip-btn" id="st-preset-copy">复制配置</button>
           </div>`
         : ""
     }
@@ -2035,47 +2190,47 @@ function openSelfTest(presetStationId = null, opts = {}) {
           <span>选择已审核中转站（或自定义）</span>
           <select name="station_pick" id="st-station-pick">
             <option value="">自定义 HTTPS 中转站地址</option>
-            ${stations.map((s) => `<option value="${s.id}" ${Number(presetStationId) === s.id ? "selected" : ""}>#${s.id} ${esc(s.name)} (${esc(s.canonical_base_url)})</option>`).join("")}
+            ${stations.map((s) => `<option value="${s.id}" ${Number(initStationId) === s.id ? "selected" : ""}>#${s.id} ${esc(s.name)} (${esc(s.canonical_base_url)})</option>`).join("")}
           </select>
         </label>
         <label id="st-target-model-wrap" class="${officialMode ? "" : "hidden"}">
           <span>对标榜单模型名（留空则与请求模型相同）</span>
-          <input name="target_model" id="st-target-model" maxlength="120" list="st-model-list" value="${esc(defaultModel)}" placeholder="例如 Model Alpha 或留空" />
+          <input name="target_model" id="st-target-model" maxlength="120" list="st-model-list" value="${esc(initTargetModel)}" placeholder="例如 Model Alpha 或留空" />
         </label>
         <label>
           <span id="st-name-label">${officialMode ? "官方渠道 / 订阅标签 *" : "中转站名称（用于脱敏报告标识）"}</span>
-          <input name="station_name" id="st-station-name" required maxlength="120" value="${officialMode ? "官方 API 实测" : ""}" placeholder="${officialMode ? "例如：OpenAI 官方 API / DeepSeek 官方直连" : "例如：自测中转站 A"}" />
+          <input name="station_name" id="st-station-name" required maxlength="120" value="${esc(initStationName)}" placeholder="${officialMode ? "例如：OpenAI 官方 API / DeepSeek 官方直连" : "例如：自测中转站 A"}" />
         </label>
         <label>
           <span id="st-url-label">${officialMode ? "官方 API Base URL（HTTPS 基础地址）*" : "中转站 Base URL（HTTPS 基础地址）*"}</span>
-          <input name="base_url" id="st-base-url" type="url" required placeholder="${officialMode ? "https://api.openai.com/v1" : "https://api.example.com/v1"}" />
+          <input name="base_url" id="st-base-url" type="url" required value="${esc(initBaseUrl)}" placeholder="${officialMode ? "https://api.openai.com/v1" : "https://api.example.com/v1"}" />
         </label>
         <label>
           <span>接口协议</span>
           <select name="protocol">
-            <option value="chat">OpenAI Chat Completions (/chat/completions)</option>
-            <option value="responses">OpenAI Responses (/responses)</option>
-            <option value="anthropic">Anthropic Messages (/messages)</option>
+            <option value="chat" ${initProtocol === "chat" ? "selected" : ""}>OpenAI Chat Completions (/chat/completions)</option>
+            <option value="responses" ${initProtocol === "responses" ? "selected" : ""}>OpenAI Responses (/responses)</option>
+            <option value="anthropic" ${initProtocol === "anthropic" ? "selected" : ""}>Anthropic Messages (/messages)</option>
           </select>
         </label>
         <label>
           <span>请求模型名 *</span>
-          <input name="requested_model" required maxlength="120" list="st-model-list" value="${esc(defaultModel)}" placeholder="例如 gpt-4o-mini / claude-sonnet-4-5" />
+          <input name="requested_model" required maxlength="120" list="st-model-list" value="${esc(initReqModel)}" placeholder="例如 gpt-4o-mini / claude-sonnet-4-5" />
         </label>
         <label>
-          <span>API Key（仅浏览器内存直连使用，绝不发往后端）*</span>
+          <span>API Key（仅浏览器内存直连使用，绝不发往后端，不存入 Cookie）*</span>
           <input name="api_key" type="password" required autocomplete="off" spellcheck="false" placeholder="sk-..." />
         </label>
         <label>
           <span>归属测试批次</span>
-          <input name="edition" required maxlength="120" value="${esc(defaultEdition)}" />
+          <input name="edition" required maxlength="120" value="${esc(initEdition)}" />
         </label>
         <label>
           <span>总抽题数（10–50 题，5维度均衡）/ max_tokens / 超时(s)</span>
           <div class="bar" style="gap:6px">
-            <input name="count" type="number" min="10" max="50" value="10" style="width:31%" title="本次自测总题数（10–50 题，后端在全部 5 个 EvalScope 维度均衡抽取）" />
-            <input name="max_tokens" type="number" min="32" max="16384" value="2048" style="width:33%" title="max_tokens" />
-            <input name="timeout" type="number" min="5" max="120" value="45" style="width:31%" title="超时秒数" />
+            <input name="count" type="number" min="10" max="50" value="${initCount}" style="width:31%" title="本次自测总题数（10–50 题，后端在全部 5 个 EvalScope 维度均衡抽取）" />
+            <input name="max_tokens" type="number" min="32" max="16384" value="${initMaxTokens}" style="width:33%" title="max_tokens" />
+            <input name="timeout" type="number" min="5" max="120" value="${initTimeout}" style="width:31%" title="超时秒数" />
           </div>
         </label>
       </div>
@@ -2086,13 +2241,13 @@ function openSelfTest(presetStationId = null, opts = {}) {
         抽题策略：单次抽取 <b>10–50</b> 题，由后端从全部 5 个 EvalScope 维度（GSM8K / MMLU / C-Eval / ARC / IFEval，公开 ${bankInfo.total} 题${bankInfo.private_count ? ` + 私有防作弊 ${bankInfo.private_count} 题` : ""}）按总题数自动均衡随机抽取，并隐蔽混入选项重排、动态出题与多轮拆分探针。
       </div>
       <label class="check-inline">
-        <input type="checkbox" name="stream" checked />
+        <input type="checkbox" name="stream" ${initStream ? "checked" : ""} />
         <span>开启流式响应（<code>stream=true</code>，采集首字延迟 TTFT 与输出速度）</span>
       </label>
       ${
         isAdminUser
           ? `<label class="check-inline ${officialMode ? "" : "hidden"}" id="st-publish-official-wrap">
-              <input type="checkbox" name="publish_official" checked />
+              <input type="checkbox" name="publish_official" ${initPublishOfficial ? "checked" : ""} />
               <span>测完立即上报并公开为<strong>官方基准对照数据</strong>（写入趋势图官方虚线与榜单官方差值；取消勾选则先入待审队列）</span>
             </label>`
           : ""
@@ -2105,6 +2260,34 @@ function openSelfTest(presetStationId = null, opts = {}) {
     <div id="st-live-box" class="hidden"></div>
   `);
 
+  const f = $("#selftest-form");
+  const readCurrentFormPreset = () => {
+    const fd = new FormData(f);
+    const stationPick = officialMode ? "" : String(fd.get("station_pick") || "");
+    const stationName = String(fd.get("station_name") || "").trim();
+    const reqModel = String(fd.get("requested_model") || "").trim();
+    return sanitizeAdminPreset({
+      name: [stationName || (officialMode ? "官方基准" : "中转站"), reqModel]
+        .filter(Boolean)
+        .join(" · "),
+      officialMode,
+      station_id: stationPick ? Number(stationPick) : null,
+      station_name: stationName,
+      base_url: String(fd.get("base_url") || "").trim(),
+      protocol: String(fd.get("protocol") || "chat"),
+      requested_model: reqModel,
+      target_model: officialMode
+        ? String(fd.get("target_model") || "").trim() || reqModel
+        : reqModel,
+      edition: String(fd.get("edition") || defaultEdition).trim(),
+      count: Number(fd.get("count") || 10),
+      max_tokens: Number(fd.get("max_tokens") || 2048),
+      timeout: Number(fd.get("timeout") || 45),
+      stream: Boolean(f.elements.stream?.checked),
+      publish_official: officialMode && Boolean(f.elements.publish_official?.checked),
+    });
+  };
+
   if (isAdminUser) {
     $("#st-target-mode").onclick = (e) => {
       const btn = e.target.closest("[data-st-mode]");
@@ -2112,6 +2295,39 @@ function openSelfTest(presetStationId = null, opts = {}) {
       openSelfTest(presetStationId, {
         officialMode: btn.dataset.stMode === "official",
       });
+    };
+    $("#st-preset-select").onchange = (e) => {
+      const pid = e.target.value;
+      if (!pid) return;
+      const chosen = loadAdminPresets().find((p) => p.id === pid);
+      if (chosen) {
+        openSelfTest(chosen.station_id, { officialMode: chosen.officialMode, preset: chosen });
+        msg.textContent = `已从本机配置「${chosen.name}」填充，填入 API Key 即可重跑`;
+      }
+    };
+    $("#st-preset-save").onclick = () => {
+      const snap = readCurrentFormPreset();
+      if (!snap.base_url || !snap.requested_model) {
+        msg.textContent = "请至少填写 Base URL 和请求模型名后再保存配置";
+        return;
+      }
+      const res = upsertAdminPreset(snap);
+      const listNow = loadAdminPresets();
+      const sel = $("#st-preset-select");
+      sel.innerHTML =
+        `<option value="">从本机配置复制填充（${listNow.length}）…</option>` +
+        listNow
+          .map(
+            (p) =>
+              `<option value="${esc(p.id)}" ${p.id === res.preset.id ? "selected" : ""}>${p.officialMode ? "[官方] " : "[中转] "}${esc(p.name)}</option>`,
+          )
+          .join("");
+      msg.textContent = `已保存配置「${res.preset.name}」到本机 Cookie（不含 API Key，共 ${res.count} 条）`;
+    };
+    $("#st-preset-copy").onclick = async () => {
+      const snap = readCurrentFormPreset();
+      await copyText(JSON.stringify(snap, null, 2));
+      msg.textContent = "已复制当前脱敏配置 JSON（不含 API Key）到剪贴板";
     };
   }
 
@@ -2125,9 +2341,9 @@ function openSelfTest(presetStationId = null, opts = {}) {
     }
   };
   pick.onchange = syncPick;
-  if (presetStationId && !officialMode) syncPick();
+  if (initStationId && !officialMode && !initPreset) syncPick();
+  if (initPreset) f.elements.api_key?.focus();
 
-  const f = $("#selftest-form");
   f.onsubmit = async (e) => {
     e.preventDefault();
     msg.textContent = "";
@@ -2368,6 +2584,11 @@ function openSelfTest(presetStationId = null, opts = {}) {
 }
 
 function renderSelfTestHistory() {
+  const card = $("#selftest-history-card");
+  const isAdminView = Boolean(currentUser?.is_admin);
+  if (card) card.classList.toggle("hidden", !isAdminView);
+  if (!isAdminView) return;
+
   const box = $("#selftest-history");
   const pager = $("#selftest-pager");
   const isLocal = stTab === "local";
@@ -2527,6 +2748,7 @@ $("#apply").onclick = () => {
 };
 
 $("#manage").onclick = () => {
+  if (token) return admin();
   show(
     `<h2>评测管理</h2>
     <form>
@@ -2542,6 +2764,7 @@ $("#manage").onclick = () => {
     if (me?.user) {
       currentUser = me.user;
       syncAuthBtn();
+      if (currentUser.is_admin) loadSelfTests(1, stPageSize);
     }
   };
 };
@@ -2621,6 +2844,7 @@ async function admin() {
     (adminStationPage - 1) * stPageSizeStation,
     adminStationPage * stPageSizeStation,
   );
+  const adminPresets = loadAdminPresets();
 
   show(
     `<h2>导入并发布</h2>
@@ -2633,6 +2857,43 @@ async function admin() {
       <input type="file" accept=".json" required>
       <button class="dark">确认导入并公开</button>
     </form>
+
+    <div class="bar" style="margin-top:14px">
+      <h2 style="margin:0">常用评测配置 <span class="pill-sm info">${adminPresets.length} 条 · 仅存本机 Cookie</span></h2>
+      <div class="push"></div>
+      <button type="button" class="chip-btn" id="admin-preset-import-toggle">粘贴导入配置</button>
+      ${adminPresets.length ? `<button type="button" class="chip-btn" id="admin-preset-clear" style="color:var(--red)">清空本机配置</button>` : ""}
+    </div>
+    <p class="sub">保存常用测试参数到本机 Cookie（绝不保存 API Key），点击「复制并重跑」自动填表，只需填入 Key 即可重测。</p>
+    <div id="admin-preset-import-box" class="pop-item hidden" style="margin-bottom:8px">
+      <textarea id="admin-preset-json" rows="3" style="width:100%;font-family:monospace;font-size:12px" placeholder='粘贴已复制的配置 JSON（单条对象或数组，不含 api_key）'></textarea>
+      <div class="bar" style="margin-top:6px">
+        <button type="button" class="dark" style="padding:5px 11px;font-size:12px" id="admin-preset-import-save">保存到本机 Cookie</button>
+        <button type="button" class="chip-btn" id="admin-preset-import-run">直接填入并重跑</button>
+      </div>
+    </div>
+    ${
+      adminPresets.length
+        ? adminPresets
+            .map(
+              (p) => `<div class="pop-item">
+                <div class="bar">
+                  <span class="pill-sm ${p.officialMode ? "warn" : "info"}">${p.officialMode ? "官方基准" : "中转站"}</span>
+                  <b>${esc(p.name)}</b>
+                  <span class="mono" style="color:var(--text-3)">${esc(p.requested_model)}</span>
+                  <span class="push"></span>
+                  <button type="button" class="dark" style="padding:4px 10px;font-size:12px" data-preset-run="${esc(p.id)}">复制并重跑</button>
+                  <button type="button" class="chip-btn" data-preset-copy="${esc(p.id)}">复制配置</button>
+                  <button type="button" class="chip-btn" style="color:var(--red)" data-preset-del="${esc(p.id)}">删除</button>
+                </div>
+                <div class="sub" style="margin-top:4px">
+                  <span class="mono">${esc(p.base_url)}</span> · ${esc(p.protocol)} · ${p.count} 题 · max_tokens ${p.max_tokens} · 超时 ${p.timeout}s · 批次 ${esc(p.edition)}${p.officialMode && p.target_model && p.target_model !== p.requested_model ? ` · 对标 ${esc(p.target_model)}` : ""}
+                </div>
+              </div>`,
+            )
+            .join("")
+        : `<p class="sub">暂无保存配置；可在「自测上报官方数据」或「前端自测」窗口点击「保存配置到 Cookie」，也可点击上方「粘贴导入配置」。</p>`
+    }
 
     <div class="bar" style="margin-top:14px">
       <h2 style="margin:0">待审核前端自测队列 <span class="pill-sm ${pendingCount ? "warn" : "ok"}">${pendingCount} 条待审</span></h2>
@@ -2750,6 +3011,61 @@ async function admin() {
   $("#manual").onclick = manual;
   $("#admin-official-selftest").onclick = () =>
     openSelfTest(null, { officialMode: true });
+  $("#admin-preset-import-toggle").onclick = () =>
+    $("#admin-preset-import-box").classList.toggle("hidden");
+  if ($("#admin-preset-clear")) {
+    $("#admin-preset-clear").onclick = async () => {
+      saveAdminPresets([]);
+      await admin();
+      msg.textContent = "已清空本机 Cookie 中的全部测试配置";
+    };
+  }
+  $("#admin-preset-import-save").onclick = async () => {
+    const raw = $("#admin-preset-json").value.trim();
+    if (!raw) return (msg.textContent = "请先粘贴配置 JSON");
+    const parsed = JSON.parse(raw);
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    let lastCount = 0;
+    for (const it of items) {
+      if (!it.base_url || !it.requested_model) throw Error("配置缺少 base_url 或 requested_model");
+      lastCount = upsertAdminPreset(it).count;
+    }
+    await admin();
+    msg.textContent = `已导入 ${items.length} 条配置到本机 Cookie（当前共 ${lastCount} 条，不含 API Key）`;
+  };
+  $("#admin-preset-import-run").onclick = () => {
+    const raw = $("#admin-preset-json").value.trim();
+    if (!raw) return (msg.textContent = "请先粘贴配置 JSON");
+    const parsed = JSON.parse(raw);
+    const item = sanitizeAdminPreset(Array.isArray(parsed) ? parsed[0] : parsed);
+    if (!item.base_url || !item.requested_model) throw Error("配置缺少 base_url 或 requested_model");
+    openSelfTest(item.station_id, { officialMode: item.officialMode, preset: item });
+    msg.textContent = "已载入配置，填入 API Key 即可重跑";
+  };
+  for (const btn of article.querySelectorAll("[data-preset-run]")) {
+    btn.onclick = () => {
+      const p = loadAdminPresets().find((x) => x.id === btn.dataset.presetRun);
+      if (!p) return;
+      openSelfTest(p.station_id, { officialMode: p.officialMode, preset: p });
+      msg.textContent = `已复制配置「${p.name}」到测试表单，填入 API Key 即可重跑`;
+    };
+  }
+  for (const btn of article.querySelectorAll("[data-preset-copy]")) {
+    btn.onclick = async () => {
+      const p = loadAdminPresets().find((x) => x.id === btn.dataset.presetCopy);
+      if (!p) return;
+      await copyText(JSON.stringify(p, null, 2));
+      msg.textContent = `已复制配置「${p.name}」的 JSON（不含 API Key）`;
+    };
+  }
+  for (const btn of article.querySelectorAll("[data-preset-del]")) {
+    btn.onclick = async () => {
+      const rest = loadAdminPresets().filter((x) => x.id !== btn.dataset.presetDel);
+      saveAdminPresets(rest);
+      await admin();
+      msg.textContent = "已从本机 Cookie 删除该配置";
+    };
+  }
   $("#admin-st-filter").onclick = (e) => {
     const b = e.target.closest("[data-ast]");
     if (!b) return;

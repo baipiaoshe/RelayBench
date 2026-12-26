@@ -188,19 +188,20 @@
           </article>
           <article class="card info-tile">
             <span class="tile-tag">先审后公开</span>
-            <h3>提交入待审队列，审核后可并入主榜</h3>
-            <p>普通提交默认进入 <code>pending</code> 状态对外不可见；管理员核验防作弊指标与 Merkle Proof 后，可公开至自测墙或并入主排行榜。</p>
+            <h3>提交入待审队列，审核后并入主榜</h3>
+            <p>普通提交默认进入 <code>pending</code> 状态对外不可见；管理员核验防作弊指标与 Merkle Proof 后，可审核通过并入主排行榜。</p>
           </article>
         </div>
 
-        <div class="card selftest-history-card">
+        <p class="sub" id="bank-meta" style="margin:10px 2px 0"></p>
+
+        <div id="selftest-history-card" class="card selftest-history-card hidden">
           <div class="history-head">
             <div class="seg-pills" id="selftest-tabs">
               <button type="button" data-st-tab="community" class="active">已审核自测墙</button>
               <button type="button" data-st-tab="local">本机提交记录</button>
             </div>
             <div class="head-actions">
-              <span class="sub" id="bank-meta"></span>
               <button type="button" class="chip-btn hidden" id="clear-local-selftests">清空本机记录</button>
             </div>
           </div>
