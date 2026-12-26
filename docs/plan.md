@@ -1,6 +1,6 @@
 # RelayBench 开发记录与进度
 
-更新：2026-12-25 · 仓库：`baipiaoshe/RelayBench` · `[x]` 已完成，`[ ]` 待完成。
+更新：2026-12-26 · 仓库：`baipiaoshe/RelayBench` · 线上地址：https://ai.baipiaoshe.xyz/ · `[x]` 已完成，`[ ]` 待完成。
 
 ## 1. 基础架构与数据模型
 

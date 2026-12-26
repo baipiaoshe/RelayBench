@@ -2,6 +2,8 @@
 
 中转站 API 真实能力与稳定性评测榜，基于 Node.js + SQLite 开发，可直接部署到 Cloudflare Workers + D1。
 
+- **在线地址**：https://ai.baipiaoshe.xyz/
+
 公开站点只保存脱敏评测指标，不存储模型 API Key，后端也不代理或主动请求外部投稿地址。
 
 ## 功能概览
