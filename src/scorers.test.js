@@ -10,27 +10,38 @@ import {
   scoreMcqLetter,
 } from "./scorers.js";
 
-test("MCQ 选择题评分器支持中英文解释包裹与 boxed 格式", () => {
+test("MCQ 选择题评分器支持中英文解释包裹、10 选项与严格兜底", () => {
   assert.equal(extractMcqLetter("分析完毕，因此正确选项为（C）。"), "C");
   assert.equal(extractMcqLetter("After reasoning, the final answer is **B**."), "B");
   assert.equal(extractMcqLetter("So \\boxed{D}"), "D");
   assert.equal(extractMcqLetter("A."), "A");
   assert.equal(scoreMcqLetter("经过推导，答案：B", "B"), 1);
   assert.equal(scoreMcqLetter("经过推导，答案：A", "B"), 0);
+  // MMLU-Pro 10-option A-J
+  assert.equal(scoreMcqLetter("ANSWER: H", "H", { choices: "ABCDEFGHIJ" }), 1);
+  // Strict fallback: rambling prose containing English article "A" must NOT match option A!
+  assert.equal(extractMcqLetter("This is A very interesting problem without a choice."), null);
 });
 
-test("数学评分器支持 boxed、####、千分位、分数与百分比归一化", () => {
+test("数学评分器支持 boxed、####、LaTeX 千分位/转义货币、带单位首值、根式与符号", () => {
   assert.equal(scoreMathLastNumber("计算过程如下：\\boxed{3,560}", "3560"), 1);
+  assert.equal(scoreMathLastNumber("Profit is \\boxed{\\$70{,}000}", "70000"), 1);
+  assert.equal(
+    scoreMathLastNumber("\\boxed{160\\text{ minutes, or }2\\text{ hours }40\\text{ minutes (2 h 40 min).}}", "160"),
+    1,
+  );
   assert.equal(scoreMathLastNumber("Step 1...\n#### 84.0", "84"), 1);
   assert.equal(scoreMathLastNumber("结果等于 \\boxed{\\frac{3}{4}}", "0.75"), 1);
   assert.equal(scoreMathLastNumber("最终答案为 3/4", "0.75"), 1);
   assert.equal(scoreMathLastNumber("占比是 50%", "0.5"), 1);
   assert.equal(scoreMathLastNumber("总共 $1,250.50 元", "1250.5"), 1);
+  assert.equal(scoreMathLastNumber("Result: \\boxed{\\frac{3\\sqrt{2}}{2}}", "2.1213203"), 1);
+  assert.equal(scoreMathLastNumber("Result: \\boxed{(3, -2)}", "(3,-2)"), 1);
   assert.equal(scoreMathLastNumber("答案是 99", "100"), 0);
   assert.equal(extractMathCandidate("no numbers here"), null);
 });
 
-test("IFEval 指令遵循评分器校验 JSON、行数、禁词、大小写与字数", () => {
+test("IFEval 指令遵循评分器校验 JSON、复合约束、禁逗号、段落、标题与词频", () => {
   const jsonSpec = JSON.stringify({
     json_valid: true,
     no_markdown_fence: true,
@@ -62,6 +73,30 @@ test("IFEval 指令遵循评分器校验 JSON、行数、禁词、大小写与�
   };
   assert.equal(scoreIfevalConstraints("THIS RELAY STATUS IS VERIFIED", upperSpec), 1);
   assert.equal(scoreIfevalConstraints("This RELAY status is VERIFIED", upperSpec), 0);
+
+  // Multi-constraint IFEval: no_comma + title_wrapped + min_highlighted_sections + postscript_marker + keyword_freq
+  const multiSpec = {
+    no_comma: true,
+    title_wrapped: true,
+    min_highlighted_sections: 2,
+    postscript_marker: "P.S.",
+    keyword_freq: [{ keyword: "relay", relation: "at least", frequency: 2 }],
+  };
+  assert.equal(
+    scoreIfevalConstraints(
+      "<<Relay Audit>>\nThe *relay* monitors *latency* for every relay node.\nP.S. Check daily.",
+      multiSpec,
+    ),
+    1,
+  );
+  // Adding a single comma fails the strict all-or-nothing multi-constraint check
+  assert.equal(
+    scoreIfevalConstraints(
+      "<<Relay Audit>>\nThe *relay* monitors *latency*, for every relay node.\nP.S. Check daily.",
+      multiSpec,
+    ),
+    0,
+  );
 });
 
 test("四类状态映射与 RelayBench 榜单规则完全一致", () => {

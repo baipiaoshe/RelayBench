@@ -100,13 +100,13 @@ function shuffleIndices(n, randInt) {
   return arr;
 }
 
-// --- 1. MCQ Option Random Permutation ---
+// --- 1. MCQ Option Random Permutation (supports 4-option A-D through 10-option A-J for MMLU-Pro) ---
 const POSITIONAL_REF_RE =
-  /以上(?:都是|皆是|都对|全对|均正确|均错误|皆非|都不对|都不是|两者|三者)|(?:all|none|both|neither)\s+of\s+the\s+(?:above|these|options|statements)|(?:both|neither)\s+\(?[A-D]\)?\s+(?:and|or)\s+\(?[A-D]\)?/i;
+  /以上(?:都是|皆是|都对|全对|均正确|均错误|皆非|都不对|都不是|两者|三者)|(?:all|none|both|neither)\s+of\s+the\s+(?:above|these|options|statements)|(?:both|neither)\s+\(?[A-J]\)?\s+(?:and|or)\s+\(?[A-J]\)?/i;
 
 export function permuteMcqQuestion(prompt, answer, randInt = defaultRandInt) {
   const letter = String(answer || "").trim().toUpperCase();
-  if (!/^[A-D]$/.test(letter)) {
+  if (!/^[A-J]$/.test(letter)) {
     return { permuted: false, prompt, answer: letter };
   }
   const text = String(prompt || "");
@@ -114,16 +114,19 @@ export function permuteMcqQuestion(prompt, answer, randInt = defaultRandInt) {
     return { permuted: false, prompt: text, answer: letter };
   }
 
-  // Match contiguous A/B/C/D option lines (supports "A. ", "A) ", "(A) ", "A、")
+  // Match contiguous A..J option lines (supports "A. ", "A) ", "(A) ", "A、")
   const lines = text.split(/\r?\n/);
   const optIndexes = [];
   const optBodies = [];
-  const optRe = /^\s*(?:\(([A-D])\)|([A-D])[.)、:：])\s+(.+)$/;
+  const optRe = /^\s*(?:\(([A-J])\)|([A-J])[.)、:：])\s+(.+)$/;
   let prefixStyle = null;
 
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(optRe);
-    if (!m) continue;
+    if (!m) {
+      if (optIndexes.length >= 4) break;
+      continue;
+    }
     const ch = (m[1] || m[2]).toUpperCase();
     const expected = String.fromCharCode(65 + optIndexes.length);
     if (ch === expected) {
@@ -139,26 +142,25 @@ export function permuteMcqQuestion(prompt, answer, randInt = defaultRandInt) {
       optBodies.push(m[3].trim());
       prefixStyle = m[1] ? "paren" : lines[i].includes("、") ? "cn" : "dot";
     }
-    if (optIndexes.length === 4) break;
+    if (optIndexes.length === 10) break;
   }
 
-  if (optIndexes.length !== 4) {
+  const nOpts = optIndexes.length;
+  const origAnsIdx = letter.charCodeAt(0) - 65;
+  if (nOpts < 4 || origAnsIdx >= nOpts) {
     return { permuted: false, prompt: text, answer: letter };
   }
-  // Ensure contiguous option block (each option is a single line, no interleaved text)
-  for (let k = 1; k < 4; k++) {
+  for (let k = 1; k < nOpts; k++) {
     if (optIndexes[k] !== optIndexes[k - 1] + 1) {
       return { permuted: false, prompt: text, answer: letter };
     }
   }
 
-  let perm = shuffleIndices(4, randInt);
-  // Ensure actual permutation (not identity [0,1,2,3])
+  let perm = shuffleIndices(nOpts, randInt);
   if (perm.every((v, idx) => v === idx)) {
-    perm = [1, 2, 3, 0];
+    perm = [...perm.slice(1), perm[0]];
   }
 
-  const origAnsIdx = letter.charCodeAt(0) - 65;
   const newAnsIdx = perm.indexOf(origAnsIdx);
   const newAnswer = String.fromCharCode(65 + newAnsIdx);
 
@@ -170,7 +172,7 @@ export function permuteMcqQuestion(prompt, answer, randInt = defaultRandInt) {
   };
 
   const outLines = lines.slice();
-  for (let k = 0; k < 4; k++) {
+  for (let k = 0; k < nOpts; k++) {
     outLines[optIndexes[k]] = fmt(k, optBodies[perm[k]]);
   }
   return {

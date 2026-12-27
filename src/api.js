@@ -21,10 +21,20 @@ import {
 } from "./anticheat.js";
 
 const EVALSCOPE_AXES = ["gsm8k", "mmlu", "ceval", "arc", "ifeval"];
+const EVALSCOPE_WEIGHTS = {
+  ifeval: 0.25,
+  arc: 0.2,
+  mmlu: 0.2,
+  ceval: 0.2,
+  gsm8k: 0.15,
+};
 function inferEvalScopeAxis(sampleId, explicitDataset) {
   const ds = String(explicitDataset || "").trim().toLowerCase();
   if (EVALSCOPE_AXES.includes(ds)) return ds;
   const sid = String(sampleId || "").trim().toLowerCase();
+  if (sid.startsWith("aime") || sid.startsWith("math500") || sid.startsWith("math_500")) return "gsm8k";
+  if (sid.startsWith("gpqa") || sid.startsWith("super_gpqa_sci")) return "arc";
+  if (sid.startsWith("mmlu_pro") || sid.startsWith("super_gpqa_gen")) return "mmlu";
   for (const ax of EVALSCOPE_AXES) {
     if (sid.startsWith(ax + "#") || sid.startsWith(`priv#${ax}#`) || sid.startsWith(ax + "-") || sid.startsWith(ax + "_")) {
       return ax;
@@ -44,13 +54,16 @@ function summarizeEvalScopeDims(items) {
   }
   const dims = {};
   let covered = 0;
-  let totalScore = 0;
+  let weightedSum = 0;
+  let weightSum = 0;
   for (const ax of EVALSCOPE_AXES) {
     if (counts[ax] > 0) {
       const v = Number(((100 * sums[ax]) / counts[ax]).toFixed(2));
       dims[ax] = v;
       covered += 1;
-      totalScore += v;
+      const w = EVALSCOPE_WEIGHTS[ax] || 0.2;
+      weightedSum += v * w;
+      weightSum += w;
     } else {
       dims[ax] = null;
     }
@@ -59,7 +72,7 @@ function summarizeEvalScopeDims(items) {
     dims,
     counts,
     covered,
-    overall: covered > 0 ? Number((totalScore / covered).toFixed(2)) : null,
+    overall: weightSum > 0 ? Number((weightedSum / weightSum).toFixed(2)) : null,
   };
 }
 function buildStabilityProfile(r) {
@@ -479,12 +492,26 @@ export async function api(req, env) {
         }
       }
 
+      const RUNS_WINDOW_THRESHOLD = 200;
+      const forceWindow30d = url.searchParams.get("window") === "30d";
+      const cutoff30d = now - 30 * 86400;
+      const applyWindow30d = forceWindow30d || runsList.length > RUNS_WINDOW_THRESHOLD;
+      const visibleRuns = applyWindow30d
+        ? runsList.filter((r) => r.ended_at >= cutoff30d)
+        : runsList;
+      const visibleOfficial = applyWindow30d
+        ? officialList.filter((o) => o.ended_at >= cutoff30d)
+        : officialList;
+
       return json({
         demo: !!env.localDemo,
+        window_days: applyWindow30d ? 30 : null,
+        hidden_older_runs: runsList.length - visibleRuns.length,
+        hidden_older_official: officialList.length - visibleOfficial.length,
         stations: stationsList,
         suites: suitesList,
-        runs: runsList,
-        official: officialList,
+        runs: visibleRuns,
+        official: visibleOfficial,
         profiles: {
           axes: EVALSCOPE_AXES,
           stations: stationProfiles,
@@ -986,38 +1013,52 @@ export async function api(req, env) {
         privByDs.get(q.dataset).push(q);
       }
 
-      const privDsOrder = randShuffle([...privByDs.keys()]);
-      const drawnPrivate = [];
-      let pCursor = 0;
-      while (drawnPrivate.length < wantPrivate) {
-        let progressed = false;
-        for (const ds of privDsOrder) {
-          const bucket = privByDs.get(ds);
-          if (bucket.length && drawnPrivate.length < wantPrivate) {
-            drawnPrivate.push(bucket.pop());
-            progressed = true;
-          }
+      // Proportional weighted sampling across dimensions (25% math / 25% science / 20% knowledge / 15% chinese / 15% ifeval)
+      const apportionByWeights = (keys, totalSlots) => {
+        if (!keys.length || totalSlots <= 0) return {};
+        const rawWeights = keys.map((k) => ({ k, w: EVALSCOPE_WEIGHTS[k] || 0.2 }));
+        const sumW = rawWeights.reduce((a, x) => a + x.w, 0);
+        const exact = rawWeights.map((x) => {
+          const share = (totalSlots * x.w) / sumW;
+          return { k: x.k, base: Math.floor(share), rem: share - Math.floor(share) };
+        });
+        let remSlots = totalSlots - exact.reduce((a, x) => a + x.base, 0);
+        for (const x of [...exact].sort((a, b) => b.rem - a.rem)) {
+          if (remSlots <= 0) break;
+          x.base += 1;
+          remSlots -= 1;
         }
-        if (!progressed || ++pCursor > wantPrivate + 2) break;
-      }
+        return Object.fromEntries(exact.map((x) => [x.k, x.base]));
+      };
 
-      const coveredByPriv = new Set(drawnPrivate.map((q) => q.dataset));
-      const uncoveredPubDs = randShuffle([...byDs.keys()].filter((d) => !coveredByPriv.has(d)));
-      const coveredPubDs = randShuffle([...byDs.keys()].filter((d) => coveredByPriv.has(d)));
-      const dsOrder = [...uncoveredPubDs, ...coveredPubDs];
-      const drawnPublic = [];
-      let cursor = 0;
-      while (drawnPublic.length < wantPublic) {
-        let progressed = false;
-        for (const ds of dsOrder) {
-          const bucket = byDs.get(ds);
-          if (bucket.length && drawnPublic.length < wantPublic) {
-            drawnPublic.push(bucket.pop());
-            progressed = true;
+      const drawWeightedFromBuckets = (bucketMap, totalTarget) => {
+        const keys = randShuffle([...bucketMap.keys()]);
+        const quotas = apportionByWeights(keys, totalTarget);
+        const out = [];
+        for (const k of keys) {
+          const b = bucketMap.get(k);
+          const qn = quotas[k] || 0;
+          for (let i = 0; i < qn && b.length && out.length < totalTarget; i++) {
+            out.push(b.pop());
           }
         }
-        if (!progressed || ++cursor > wantPublic + 2) break;
-      }
+        let guard = 0;
+        while (out.length < totalTarget && guard++ < totalTarget + 5) {
+          let progressed = false;
+          for (const k of keys) {
+            const b = bucketMap.get(k);
+            if (b.length && out.length < totalTarget) {
+              out.push(b.pop());
+              progressed = true;
+            }
+          }
+          if (!progressed) break;
+        }
+        return out;
+      };
+
+      const drawnPrivate = drawWeightedFromBuckets(privByDs, wantPrivate);
+      const drawnPublic = drawWeightedFromBuckets(byDs, wantPublic);
 
       const allItems = [...drawnPublic, ...drawnPrivate].map((q) => {
         let finalPrompt = q.prompt;
@@ -1988,6 +2029,145 @@ export async function api(req, env) {
           "SELECT id,name,canonical_base_url,status FROM stations ORDER BY id DESC",
         ),
       );
+    if (p === "/admin/runs") {
+      const kind = b.type ? text(b.type) : "";
+      check(["", "run", "official"].includes(kind), "记录类型无效");
+      const { page, pageSize, offset } = parsePage(b.page, b.page_size, 10, 50);
+      const cutoff30d = now - 30 * 86400;
+      const [runRows, offRows, oldStRow] = await Promise.all([
+        kind === "official"
+          ? Promise.resolve([])
+          : rows(
+              `SELECT m.task_id AS id, 'run' AS record_type, m.station_id, s.name AS label, m.edition, m.model, m.grade AS score, m.tested, m.requests, m.truncations, m.anomalies, m.failures, m.started_at, m.ended_at
+               FROM run_metrics m JOIN stations s ON s.id=m.station_id
+               WHERE m.published_at IS NOT NULL ORDER BY m.ended_at DESC, m.task_id DESC`,
+            ),
+        kind === "run"
+          ? Promise.resolve([])
+          : rows(
+              `SELECT id, 'official' AS record_type, NULL AS station_id, subscription_label AS label, edition, model, score, NULL AS tested, NULL AS requests, NULL AS truncations, NULL AS anomalies, NULL AS failures, started_at, ended_at
+               FROM manual_baselines WHERE published_at IS NOT NULL ORDER BY ended_at DESC, id DESC`,
+            ),
+        query("SELECT count(*) AS n FROM self_tests WHERE ended_at < ?", cutoff30d).first(),
+      ]);
+      const merged = [...runRows, ...offRows].sort((a, b2) => (b2.ended_at || 0) - (a.ended_at || 0));
+      const total = merged.length;
+      const items = merged.slice(offset, offset + pageSize);
+      const olderRuns = runRows.filter((r) => (r.ended_at || 0) < cutoff30d).length;
+      const olderOfficial = offRows.filter((r) => (r.ended_at || 0) < cutoff30d).length;
+      return json({
+        items,
+        total,
+        page,
+        page_size: pageSize,
+        total_pages: Math.max(1, Math.ceil(total / pageSize)),
+        older_than_30d_runs: olderRuns,
+        older_than_30d_official: olderOfficial,
+        older_than_30d_selftests: oldStRow?.n || 0,
+      });
+    }
+    if (p === "/admin/runs/delete") {
+      const delType = text(b.type);
+      check(["run", "official", "selftest", "older_than"].includes(delType), "删除类型无效");
+
+      if (delType === "run") {
+        const taskId = text(b.task_id || b.id);
+        const existing = await query("SELECT task_id FROM runs WHERE task_id=?", taskId).first();
+        check(existing, "跑分记录不存在", 404);
+        await db.batch([
+          query("DELETE FROM attempts WHERE task_id=?", taskId),
+          query("DELETE FROM runs WHERE task_id=?", taskId),
+          query("DELETE FROM imports WHERE id=?", taskId),
+          query("UPDATE self_tests SET promoted_task_id=NULL WHERE promoted_task_id=?", taskId),
+        ]);
+        return json({ ok: true, type: "run", deleted: 1, task_id: taskId });
+      }
+
+      if (delType === "official") {
+        const offId = num(Number(b.id));
+        const existing = await query("SELECT id FROM manual_baselines WHERE id=?", offId).first();
+        check(existing, "官方基准记录不存在", 404);
+        await query("DELETE FROM manual_baselines WHERE id=?", offId).run();
+        return json({ ok: true, type: "official", deleted: 1, id: offId });
+      }
+
+      if (delType === "selftest") {
+        const stId = text(b.id);
+        const rec = await query(
+          "SELECT id, edition, requested_model, station_name, started_at, ended_at, promoted_task_id FROM self_tests WHERE id=?",
+          stId,
+        ).first();
+        check(rec, "自测记录不存在", 404);
+        const cascade = b.cascade !== false;
+        const delBatch = [];
+        if (cascade && rec.promoted_task_id) {
+          if (rec.promoted_task_id.startsWith("official:")) {
+            delBatch.push(
+              query(
+                "DELETE FROM manual_baselines WHERE edition=? AND model=? AND subscription_label=? AND started_at=? AND ended_at=?",
+                rec.edition || "Standard 01",
+                rec.requested_model,
+                rec.station_name,
+                rec.started_at,
+                rec.ended_at,
+              ),
+              query("DELETE FROM imports WHERE id=?", rec.promoted_task_id),
+            );
+          } else {
+            delBatch.push(
+              query("DELETE FROM attempts WHERE task_id=?", rec.promoted_task_id),
+              query("DELETE FROM runs WHERE task_id=?", rec.promoted_task_id),
+              query("DELETE FROM imports WHERE id=?", rec.promoted_task_id),
+            );
+          }
+        }
+        delBatch.push(query("DELETE FROM self_tests WHERE id=?", stId));
+        await db.batch(delBatch);
+        return json({ ok: true, type: "selftest", deleted: 1, id: stId, cascaded: Boolean(cascade && rec.promoted_task_id) });
+      }
+
+      // Batch cleanup older than N days (default 30 days)
+      const days = num(Number(b.days ?? 30), 3650);
+      check(days >= 1, "清理天数至少为 1 天");
+      const cutoff = now - days * 86400;
+      const includeOfficial = b.include_official !== false;
+      const includeSelftests = b.include_selftests !== false;
+
+      const oldRuns = await rows("SELECT task_id FROM runs WHERE ended_at < ?", cutoff);
+      const oldOff = includeOfficial
+        ? await rows("SELECT id FROM manual_baselines WHERE ended_at < ?", cutoff)
+        : [];
+      const oldSt = includeSelftests
+        ? await rows("SELECT id FROM self_tests WHERE ended_at < ?", cutoff)
+        : [];
+
+      const delBatch = [];
+      for (const r of oldRuns) {
+        delBatch.push(
+          query("DELETE FROM attempts WHERE task_id=?", r.task_id),
+          query("DELETE FROM runs WHERE task_id=?", r.task_id),
+          query("DELETE FROM imports WHERE id=?", r.task_id),
+          query("UPDATE self_tests SET promoted_task_id=NULL WHERE promoted_task_id=?", r.task_id),
+        );
+      }
+      if (includeOfficial && oldOff.length) {
+        delBatch.push(query("DELETE FROM manual_baselines WHERE ended_at < ?", cutoff));
+      }
+      if (includeSelftests && oldSt.length) {
+        delBatch.push(query("DELETE FROM self_tests WHERE ended_at < ?", cutoff));
+      }
+      if (delBatch.length) await db.batch(delBatch);
+
+      return json({
+        ok: true,
+        type: "older_than",
+        days,
+        cutoff,
+        deleted_runs: oldRuns.length,
+        deleted_official: oldOff.length,
+        deleted_selftests: oldSt.length,
+      });
+    }
     if (p === "/review") {
       check(["approved", "rejected"].includes(b.status));
       await query(
@@ -2301,13 +2481,26 @@ export async function api(req, env) {
     if (p === "/import" && b.type === "question_bank") {
       check(Array.isArray(b.items) && b.items.length > 0 && b.items.length <= 2000, "题库条目数需在 1–2000 之间");
       const defaultVis = b.visibility === "private" ? "private" : "public";
-      const existingHashes = new Set(
-        (await rows("SELECT sha256 FROM question_bank")).map((r) => r.sha256),
+      const replaceBank = Boolean(b.replace);
+      const targetVisSet = new Set(
+        b.items.map((item) =>
+          item?.visibility === "private" || defaultVis === "private" ? "private" : "public",
+        ),
       );
-      const existingIds = new Set(
-        (await rows("SELECT sample_id FROM question_bank")).map((r) => r.sample_id),
-      );
-      const qBatch = [];
+      const targetVisList = [...targetVisSet];
+      const existingRows = await rows("SELECT sample_id,sha256,visibility FROM question_bank");
+      const existingHashes = new Set();
+      const existingIds = new Set();
+      let deletedOld = 0;
+      for (const r of existingRows) {
+        if (replaceBank && targetVisSet.has(r.visibility)) {
+          deletedOld++;
+          continue;
+        }
+        existingHashes.add(r.sha256);
+        existingIds.add(r.sample_id);
+      }
+      const insertBatch = [];
       let skippedDuplicates = 0;
       for (const item of b.items) {
         const sid = text(item.sample_id);
@@ -2335,7 +2528,7 @@ export async function api(req, env) {
         }
         existingHashes.add(computedHash);
         existingIds.add(sid);
-        qBatch.push(
+        insertBatch.push(
           query(
             "INSERT OR IGNORE INTO question_bank(sample_id,dataset,visibility,sha256,prompt,scorer,answer,meta_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
             sid,
@@ -2350,12 +2543,22 @@ export async function api(req, env) {
           ),
         );
       }
+      const qBatch = [
+        ...(replaceBank
+          ? targetVisList.map((vis) =>
+              query("DELETE FROM question_bank WHERE visibility=?", vis),
+            )
+          : []),
+        ...insertBatch,
+      ];
       if (qBatch.length) await db.batch(qBatch);
       return json({
         ok: true,
         visibility: defaultVis,
+        replaced: replaceBank,
+        deleted_old: replaceBank ? deletedOld : 0,
         total: b.items.length,
-        imported: qBatch.length,
+        imported: insertBatch.length,
         skipped_duplicates: skippedDuplicates,
       });
     }

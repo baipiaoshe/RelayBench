@@ -35,6 +35,7 @@
           <a href="#leaderboard-section">榜单</a>
           <a href="#trend-section">降智与趋势</a>
           <a href="#efficiency-section">表现与消耗</a>
+          <a href="#datasets-section">评测集</a>
           <a href="#selftest-section">前端自测</a>
           <button type="button" class="nav-link-btn" id="open-compare-nav">多站对比</button>
         </div>
@@ -165,6 +166,97 @@
         <div class="scatter-layout">
           <div class="card scatter-side" id="scatter-side"></div>
           <div class="card scatter-main" id="scatter-main"></div>
+        </div>
+      </section>
+
+      <!-- Benchmark Datasets & Scoring Methodology Section (ModelDial-inspired) -->
+      <section class="section-block" id="datasets-section">
+        <div class="section-head">
+          <div>
+            <h2>评测集与评分标准 · Standard 02</h2>
+            <p class="sub">淘汰已饱和的入门送分题，采用五维加权高区分度题库 + 私有防作弊双轨盲评；公开维度、权重与判分规则，隐藏私有题原文防刷题</p>
+          </div>
+          <span class="pill-sm info">EvalScope 1.15.1 严格对齐</span>
+        </div>
+
+        <div class="ds-grid-5">
+          <article class="card ds-card">
+            <div class="bar">
+              <h3>严苛指令遵循</h3>
+              <span class="push"></span>
+              <span class="pill-sm info">权重 25%</span>
+            </div>
+            <p class="sub">最高权重、Token 极省且最敏感抓降智：全量采用 2–4 条复合硬约束并行校验，漏掉任意一条即判 0 分。</p>
+            <div class="ds-caps">
+              <b>覆盖来源与能力</b>
+              <span>IFEval 2–4 条复合约束（优先 3–4 约束）· JSON 结构/禁代码块 · 禁逗号/双引号 · 段落/句数/字数 · 标题/高亮/附言/词频与字母频次</span>
+            </div>
+          </article>
+
+          <article class="card ds-card">
+            <div class="bar">
+              <h3>科学逻辑</h3>
+              <span class="push"></span>
+              <span class="pill-sm info">权重 20%</span>
+            </div>
+            <p class="sub">以高区分且省 Token 的 10 选项研究生级 SuperGPQA 理工医为主，辅以少量 GPQA-Diamond 与 ARC-Challenge（零 ARC-Easy）。</p>
+            <div class="ds-caps">
+              <b>覆盖来源与能力</b>
+              <span>SuperGPQA 理工/工程/医学 (10 选 1) · 少量 GPQA-Diamond · ARC-Challenge · 严格 EvalScope 格式提取</span>
+            </div>
+          </article>
+
+          <article class="card ds-card">
+            <div class="bar">
+              <h3>综合知识</h3>
+              <span class="push"></span>
+              <span class="pill-sm info">权重 20%</span>
+            </div>
+            <p class="sub">全量 10 选 1（A–J），盲猜命中率压至 10%，覆盖人文社科、法律、经济与跨学科专业知识。</p>
+            <div class="ds-caps">
+              <b>覆盖来源与能力</b>
+              <span>SuperGPQA 人文/法律/经管 (10 选 1) · MMLU-Pro 14 学科 (10 选 1) · 运行期 10 选项随机重排防查表</span>
+            </div>
+          </article>
+
+          <article class="card ds-card">
+            <div class="bar">
+              <h3>中文高阶</h3>
+              <span class="push"></span>
+              <span class="pill-sm info">权重 20%</span>
+            </div>
+            <p class="sub">精选 C-Eval 大学与职业资格高难学科，淘汰常识送分题，低 Token 精准检验中文专业能力。</p>
+            <div class="ds-caps">
+              <b>覆盖来源与能力</b>
+              <span>高等数学 · 离散数学 · 概率统计 · 大学物理/化学 · 计组/OS/计网 · 法律 · 临床医学/执业医师 · 形式逻辑</span>
+            </div>
+          </article>
+
+          <article class="card ds-card">
+            <div class="bar">
+              <h3>数学推理</h3>
+              <span class="push"></span>
+              <span class="pill-sm info">权重 15%</span>
+            </div>
+            <p class="sub">以 MATH-500 高难卷（L4–L5）为主并少量点缀 AIME-2025，兼顾推理深度与自测 Token 成本。</p>
+            <div class="ds-caps">
+              <b>覆盖来源与能力</b>
+              <span>MATH-500 (Level 4–5) · 少量 AIME-2025 · 动态参数防查表题 · LaTeX / 分数 / 根式 / 千分位精确数值核验</span>
+            </div>
+          </article>
+        </div>
+
+        <div class="card ds-why-card">
+          <div class="ds-why-grid">
+            <div>
+              <b>为什么采用「SuperGPQA + 严苛多约束 + 双轨防作弊」？</b>
+              <p class="sub">参考 ICML 2026 反饱和研究与 Scale MASK 实践：既淘汰已饱和的老送分题，又控制超长推演题（AIME/GPQA）占比以节省用户自带 Key 的 Token 开销。每次按 25/20/20/20/15 权重动态抽题，并隐蔽混入约 35% 私有库题、10 选项随机重排、动态题与 3 轮拆分探针。</p>
+            </div>
+            <div>
+              <b>统一四类状态与严苛评分规则</b>
+              <p class="sub">每维满分均为 100 分，缺项不补 0；仅 <code>stop</code> / <code>end_turn</code> 参与判分，<code>max_tokens</code> 截断、异常结束或请求失败一律计 0 分；MCQ 严格对齐 EvalScope 格式提取，杜绝乱答蒙对；所有抽题与结果均生成 SHA-256 Merkle 承诺并支持后台逐叶核验。</p>
+            </div>
+          </div>
         </div>
       </section>
 

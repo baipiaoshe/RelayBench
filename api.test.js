@@ -898,4 +898,90 @@ test("验证、审核、导入、重试统计、基准隔离和重复保护", as
   const sharedCount = await migratedDb.prepare("SELECT COUNT(*) AS c FROM self_tests WHERE session_id='sess-shared'").first();
   assert.equal(sharedCount.c, 2);
   rmSync(legacyPath, { force: true });
+
+  // Question bank replace mode: replaces ONLY matching visibility atomically while preserving the other visibility
+  const privCountBefore = (await send("quiz/bank")).private_count;
+  const repRes = await send("import", {
+    type: "question_bank",
+    visibility: "public",
+    replace: true,
+    items: [
+      {
+        dataset: "gsm8k",
+        sample_id: "rep#math#01",
+        prompt: "Compute 7 * 8.",
+        scorer: "math_last_number",
+        answer: "56",
+        meta: { source: "test" },
+      },
+      {
+        dataset: "arc",
+        sample_id: "rep#arc#01",
+        prompt: "Pick A.\nA. yes\nB. no\nC. maybe\nD. none",
+        scorer: "mcq_letter",
+        answer: "A",
+        meta: { choices: "ABCD" },
+      },
+    ],
+  });
+  assert.equal(repRes.replaced, true);
+  assert.ok(repRes.deleted_old > 0);
+  assert.equal(repRes.imported, 2);
+  const bankAfterRep = await send("quiz/bank");
+  assert.equal(bankAfterRep.total, 2);
+  assert.equal(bankAfterRep.private_count, privCountBefore);
+
+  // Admin run deletion & 30-day window cutoff
+  await send("admin/runs", { page: 1 }, 401, "", u1Headers);
+  await send("admin/runs/delete", { type: "older_than", days: 30 }, 401, "", u1Headers);
+
+  const runsBeforeDel = await send("admin/runs", { page: 1, page_size: 50 });
+  assert.ok(runsBeforeDel.total >= 2);
+  assert.ok(runsBeforeDel.older_than_30d_runs >= 1);
+
+  // ?window=30d hides runs older than 30 days
+  const windowedData = await send("data?window=30d");
+  assert.equal(windowedData.window_days, 30);
+  assert.ok(windowedData.hidden_older_runs >= 1);
+
+  // Import a fresh recent run (within 1 day) so we verify older_than=30 preserves recent runs!
+  const nowSec = Math.floor(Date.now() / 1000);
+  const baseRun = example("run");
+  await send("import", {
+    ...baseRun,
+    id: "recent-run-keep",
+    start: nowSec - 300,
+    end: nowSec - 60,
+    attempts: baseRun.attempts.map((a, idx) => ({ ...a, time: nowSec - 200 + idx * 10 })),
+  });
+
+  // Delete single official baseline
+  const offBeforeSingleDel = (await send("data")).official;
+  const targetOff = offBeforeSingleDel[0];
+  const delOffRes = await send("admin/runs/delete", { type: "official", id: targetOff.id });
+  assert.equal(delOffRes.deleted, 1);
+  assert.equal((await send("data")).official.length, offBeforeSingleDel.length - 1);
+
+  // Delete single promoted self-test with cascade
+  const stBeforeDel = await send("admin/selftests", { page: 1, page_size: 50 });
+  const targetSt = stBeforeDel.items[0];
+  const delStRes = await send("admin/runs/delete", { type: "selftest", id: targetSt.id, cascade: true });
+  assert.equal(delStRes.deleted, 1);
+
+  // Batch delete all records older than 30 days -> old runs removed, recent-run-keep preserved!
+  const pruneRes = await send("admin/runs/delete", {
+    type: "older_than",
+    days: 30,
+    include_official: true,
+    include_selftests: true,
+  });
+  assert.ok(pruneRes.deleted_runs >= 1);
+  const runsAfterPrune = (await send("data")).runs;
+  assert.ok(runsAfterPrune.some((r) => r.task_id === "recent-run-keep"));
+  assert.ok(runsAfterPrune.every((r) => r.ended_at >= nowSec - 30 * 86400));
+
+  // Delete the remaining single run by task_id
+  const delSingleRun = await send("admin/runs/delete", { type: "run", task_id: "recent-run-keep" });
+  assert.equal(delSingleRun.deleted, 1);
+  assert.ok(!(await send("data")).runs.some((r) => r.task_id === "recent-run-keep"));
 });
