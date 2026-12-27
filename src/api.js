@@ -1590,7 +1590,7 @@ export async function api(req, env) {
         const resultTree = await buildMerkleTree(resultLeaves);
         const recordId = effortVal ? `st-${sessionId}-${effortVal}` : `st-${sessionId}`;
 
-        const baseTargetModel = publishOfficial && b.target_model ? text(b.target_model) : sess.model;
+        const baseTargetModel = user.is_admin && b.target_model ? text(b.target_model) : sess.model;
         const modelWithEffort = formatModelWithEffort(baseTargetModel, effortVal || "default");
         const editionVal = publishOfficial && b.edition ? text(b.edition) : sess.edition;
         const labelVal = publishOfficial
@@ -1711,6 +1711,7 @@ export async function api(req, env) {
           session_merkle_root: sess.merkle_root || null,
           result_merkle_root: r.resultRoot,
           result_leaves: r.resultLeaves,
+          actual_requested_model: sess.model,
           effort: r.effortVal || "default",
           mapping_mode: r.mappingMode,
           probe_scores: {
@@ -2334,7 +2335,7 @@ export async function api(req, env) {
       const total = totalRow?.n || 0;
       const list = stFilter
         ? await rows(
-            `SELECT st.*, u.username AS submitter_name, u.email AS submitter_email, qs.sample_ids_json AS session_samples_json, qs.created_at AS session_created_at, qs.submitted_at AS session_submitted_at
+            `SELECT st.*, u.username AS submitter_name, u.email AS submitter_email, qs.model AS session_model, qs.sample_ids_json AS session_samples_json, qs.created_at AS session_created_at, qs.submitted_at AS session_submitted_at
              FROM self_tests st
              LEFT JOIN users u ON u.id=st.user_id
              LEFT JOIN quiz_sessions qs ON qs.session_id=st.session_id
@@ -2344,7 +2345,7 @@ export async function api(req, env) {
             offset,
           )
         : await rows(
-            `SELECT st.*, u.username AS submitter_name, u.email AS submitter_email, qs.sample_ids_json AS session_samples_json, qs.created_at AS session_created_at, qs.submitted_at AS session_submitted_at
+            `SELECT st.*, u.username AS submitter_name, u.email AS submitter_email, qs.model AS session_model, qs.sample_ids_json AS session_samples_json, qs.created_at AS session_created_at, qs.submitted_at AS session_submitted_at
              FROM self_tests st
              LEFT JOIN users u ON u.id=st.user_id
              LEFT JOIN quiz_sessions qs ON qs.session_id=st.session_id
@@ -2472,9 +2473,10 @@ export async function api(req, env) {
             now,
           ),
           query(
-            "UPDATE self_tests SET status='approved', reviewed_at=?, edition=?, promoted_task_id=? WHERE id=?",
+            "UPDATE self_tests SET status='approved', reviewed_at=?, edition=?, requested_model=?, promoted_task_id=? WHERE id=?",
             now,
             targetEdition,
+            targetModel,
             officialId,
             id,
           ),
@@ -2603,10 +2605,11 @@ export async function api(req, env) {
       });
       batch.push(
         query(
-          "UPDATE self_tests SET status='approved', reviewed_at=?, station_id=?, edition=?, promoted_task_id=? WHERE id=?",
+          "UPDATE self_tests SET status='approved', reviewed_at=?, station_id=?, edition=?, requested_model=?, promoted_task_id=? WHERE id=?",
           now,
           stationId,
           targetEdition,
+          targetModel,
           taskId,
           id,
         ),

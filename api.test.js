@@ -1050,4 +1050,73 @@ test("验证、审核、导入、重试统计、基准隔离和重复保护", as
   assert.ok(appliedNl);
   assert.equal(appliedNl.canonical_base_url, "");
   assert.equal(appliedNl.status, "pending");
+
+  // Admin relay station self-test with target_model alias (different from requested_model sent to relay)
+  const aliasStart = await send("quiz/start", {
+    station_id: noLink1.station.id,
+    base_url: "http://127.0.0.1:8317/v1",
+    protocol: "chat",
+    edition: "Standard 01",
+    model: "vendor/deepseek-v4.1-flash-2026",
+    count: 10,
+    efforts: ["low", "high"],
+  });
+  const aliasSubmit = await send("quiz/submit", {
+    session_id: aliasStart.session_id,
+    target_model: "deepseek-v4.1-flash",
+    tier_runs: [
+      {
+        effort: "low",
+        mapping_mode: "param",
+        submissions: aliasStart.questions.map((q) => ({
+          sample_id: q.sample_id,
+          response_text: "A",
+          finish_reason: "stop",
+          latency_ms: 400,
+          output: 120,
+          total: 200,
+        })),
+      },
+      {
+        effort: "high",
+        mapping_mode: "param",
+        submissions: aliasStart.questions.map((q) => ({
+          sample_id: q.sample_id,
+          response_text: "A",
+          finish_reason: "stop",
+          latency_ms: 1400,
+          output: 800,
+          total: 900,
+        })),
+      },
+    ],
+  });
+  assert.equal(aliasSubmit.results.length, 2);
+  assert.equal(aliasSubmit.results[0].record.requested_model, "deepseek-v4.1-flash~low");
+  assert.equal(aliasSubmit.results[1].record.requested_model, "deepseek-v4.1-flash~high");
+  // Promote aliased relay self-test to leaderboard & verify runs uses canonical target_model
+  await send("admin/selftests/review", {
+    id: aliasSubmit.results[0].id,
+    action: "approve_promote",
+  });
+  const runsAfterAlias = (await send("data")).runs;
+  assert.ok(
+    runsAfterAlias.some(
+      (r) => r.station_id === noLink1.station.id && r.model === "deepseek-v4.1-flash~low",
+    ),
+  );
+  // Also verify admin can override model name during review
+  await send("admin/selftests/review", {
+    id: aliasSubmit.results[1].id,
+    action: "approve_promote",
+    model: "deepseek-v4.1-flash-override~high",
+  });
+  const runsAfterOverride = (await send("data")).runs;
+  assert.ok(
+    runsAfterOverride.some(
+      (r) =>
+        r.station_id === noLink1.station.id &&
+        r.model === "deepseek-v4.1-flash-override~high",
+    ),
+  );
 });

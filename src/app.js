@@ -3289,7 +3289,10 @@ function openSelfTest(presetStationId = null, opts = {}) {
   const initBaseUrl = initPreset ? initPreset.base_url : "";
   const initProtocol = initPreset ? initPreset.protocol : "chat";
   const initReqModel = initPreset?.requested_model || defaultModel;
-  const initTargetModel = initPreset?.target_model || initReqModel;
+  const initTargetModel =
+    initPreset?.target_model && initPreset.target_model !== initReqModel
+      ? initPreset.target_model
+      : "";
   const initApiKey = initPreset?.api_key || "";
   const initEdition = initPreset?.edition || defaultEdition;
   const initCount = initPreset?.count || 25;
@@ -3339,10 +3342,14 @@ function openSelfTest(presetStationId = null, opts = {}) {
             ${stations.map((s) => `<option value="${s.id}" ${Number(initStationId) === s.id ? "selected" : ""}>#${s.id} ${esc(s.name)}${s.canonical_base_url ? ` (${esc(s.canonical_base_url)})` : "（无公开链接）"}</option>`).join("")}
           </select>
         </label>
-        <label id="st-target-model-wrap" class="${officialMode ? "" : "hidden"}">
-          <span>对标榜单模型名（留空则与请求模型相同）</span>
-          <input name="target_model" id="st-target-model" maxlength="120" list="st-model-list" value="${esc(initTargetModel)}" placeholder="例如 Model Alpha 或留空" />
-        </label>
+        ${
+          isAdminUser
+            ? `<label id="st-target-model-wrap">
+                <span>对标榜单模型名（留空则与请求模型相同）</span>
+                <input name="target_model" id="st-target-model" maxlength="120" list="st-model-list" value="${esc(initTargetModel)}" placeholder="例如 Model Alpha 或留空（解决中转站模型别名不一致）" />
+              </label>`
+            : ""
+        }
         <label>
           <span id="st-name-label">${officialMode ? "官方渠道 / 订阅标签 *" : "中转站名称（用于脱敏报告标识）"}</span>
           <input name="station_name" id="st-station-name" required maxlength="120" value="${esc(initStationName)}" placeholder="${officialMode ? "例如：OpenAI 官方 API / DeepSeek 官方直连" : "例如：自测中转站 A"}" />
@@ -3726,7 +3733,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
       base_url: String(fd.get("base_url") || "").trim(),
       protocol: String(fd.get("protocol") || "chat"),
       requested_model: reqModel,
-      target_model: String(fd.get("target_model") || "").trim() || reqModel,
+      target_model: String(fd.get("target_model") || "").trim(),
       api_key: includeKey ? String(fd.get("api_key") || "").trim() : "",
       edition: String(fd.get("edition") || defaultEdition).trim(),
       count: Number(fd.get("count") || 25),
@@ -3840,9 +3847,10 @@ function openSelfTest(presetStationId = null, opts = {}) {
       (officialMode ? "官方 API 实测" : new URL(baseUrl).hostname);
     const protocol = String(fd.get("protocol") || "chat");
     const requestedModel = String(fd.get("requested_model") || "").trim();
-    const targetModel = officialMode
-      ? String(fd.get("target_model") || "").trim() || requestedModel
-      : requestedModel;
+    const rawTargetModel = isAdminUser
+      ? String(fd.get("target_model") || "").trim()
+      : "";
+    const targetModel = rawTargetModel || requestedModel;
     const publishOfficial =
       officialMode && Boolean(f.elements.publish_official?.checked);
     const targetEdition = String(fd.get("edition") || defaultEdition).trim();
@@ -4218,6 +4226,8 @@ function openSelfTest(presetStationId = null, opts = {}) {
     );
 
     const stripSub = ({ dataset, http_status, error_detail, ...rest }) => rest;
+    const adminTargetExtra =
+      isAdminUser && rawTargetModel ? { target_model: rawTargetModel } : {};
     const officialExtra = publishOfficial
       ? {
           publish_official: true,
@@ -4225,7 +4235,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
           edition: targetEdition,
           target_model: targetModel,
         }
-      : {};
+      : adminTargetExtra;
 
     let gradedRes;
     try {
@@ -4832,7 +4842,7 @@ async function admin() {
                       · 会话：<span class="mono">${esc(r.session_id || "非抽题提交")}</span>
                       ${r.merkle_root ? ` · Merkle：<span class="mono">#${esc(r.merkle_root.slice(0, 12))}</span>` : ""}
                       · 批次：${esc(r.edition || "Standard 01")}
-                      · 模型：<span class="mono">${esc(r.requested_model)}</span>${r.reported_model ? ` → <span class="mono ${mismatch ? "rate-warn" : ""}">${esc(r.reported_model)}</span>` : ""}
+                      · 榜单模型：<span class="mono">${esc(r.requested_model)}</span>${r.session_model && r.session_model !== parseModelEffort(r.requested_model).base ? ` <span class="sub">（实发 <span class="mono">${esc(r.session_model)}</span>）</span>` : ""}${r.reported_model ? ` → <span class="mono ${mismatch ? "rate-warn" : ""}">${esc(r.reported_model)}</span>` : ""}
                     </div>
                     <div class="sub">
                       得分 <b>${Number(r.score).toFixed(2)}</b>（${r.samples_passed}/${r.samples_total} 通过）
@@ -4862,6 +4872,7 @@ async function admin() {
                                   </select>`
                                 : `<span class="sub">已匹配站点 #${r.station_id}</span>`
                             }
+                            <input type="text" data-st-model="${esc(r.id)}" value="${esc(r.requested_model)}" list="admin-model-datalist" style="padding:4px 8px;font-size:12px;width:190px" placeholder="对标榜单模型名" title="并榜/发布使用的榜单模型名，可在此直接修正" />
                             <button type="button" class="dark" style="padding:5px 11px;font-size:12px" data-st-act="approve_promote" data-st-id="${esc(r.id)}">通过并入主榜</button>
                             <button type="button" class="chip-btn" data-st-act="approve_official" data-st-id="${esc(r.id)}">发布为官方基准</button>
                             <button type="button" class="chip-btn" data-st-act="approve" data-st-id="${esc(r.id)}">仅公开自测墙</button>
@@ -4876,6 +4887,9 @@ async function admin() {
             : `<p class="empty">当前筛选下暂无前端自测记录</p>`
         }
         <div id="admin-st-pager" class="pager"></div>
+        <datalist id="admin-model-datalist">
+          ${models.map((m) => `<option value="${esc(m)}"></option>`).join("")}
+        </datalist>
       `;
     } else if (adminTab === "stations") {
       panelHtml = `
@@ -5123,7 +5137,14 @@ async function admin() {
           const action = btn.dataset.stAct;
           const sel = article.querySelector(`[data-st-bind="${CSS.escape(id)}"]`);
           const station_id = sel && sel.value ? Number(sel.value) : undefined;
-          await call("admin/selftests/review", { id, action, station_id });
+          const modInp = article.querySelector(`[data-st-model="${CSS.escape(id)}"]`);
+          const overrideModel = modInp ? modInp.value.trim() : "";
+          await call("admin/selftests/review", {
+            id,
+            action,
+            station_id,
+            ...(overrideModel ? { model: overrideModel } : {}),
+          });
           await load();
           await admin();
           msg.textContent =
