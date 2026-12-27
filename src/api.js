@@ -169,6 +169,16 @@ async function verifyPassword(password, stored) {
   );
   return equalConst(hex(new Uint8Array(bits)), parts[2]);
 }
+const NOLINK_PREFIX = "nolink://";
+export function publicStationUrl(raw) {
+  const s = String(raw || "");
+  return !s || s.startsWith(NOLINK_PREFIX) ? "" : s;
+}
+function encodeOptionalStationUrl(raw) {
+  const s = raw == null ? "" : String(raw).trim();
+  if (!s) return `${NOLINK_PREFIX}${crypto.randomUUID()}`;
+  return canonical(s);
+}
 export function canonical(s) {
   check(
     /^https:\/\/[a-z0-9.-]+(?::443)?(?:\/[a-z0-9._~-]+)*\/*$/i.test(text(s)) &&
@@ -508,9 +518,15 @@ export async function api(req, env) {
         window_days: applyWindow30d ? 30 : null,
         hidden_older_runs: runsList.length - visibleRuns.length,
         hidden_older_official: officialList.length - visibleOfficial.length,
-        stations: stationsList,
+        stations: stationsList.map((s) => ({
+          ...s,
+          canonical_base_url: publicStationUrl(s.canonical_base_url),
+        })),
         suites: suitesList,
-        runs: visibleRuns,
+        runs: visibleRuns.map((r) => ({
+          ...r,
+          canonical_base_url: publicStationUrl(r.canonical_base_url),
+        })),
         official: visibleOfficial,
         profiles: {
           axes: EVALSCOPE_AXES,
@@ -556,7 +572,10 @@ export async function api(req, env) {
         offset,
       );
       return json({
-        items,
+        items: items.map((r) => ({
+          ...r,
+          canonical_base_url: publicStationUrl(r.canonical_base_url),
+        })),
         total,
         page,
         page_size: pageSize,
@@ -638,9 +657,14 @@ export async function api(req, env) {
       );
     if (req.method === "GET" && p === "/stations")
       return json(
-        await rows(
-          "SELECT id,name,canonical_base_url FROM stations WHERE status='approved' ORDER BY id",
-        ),
+        (
+          await rows(
+            "SELECT id,name,canonical_base_url FROM stations WHERE status='approved' ORDER BY id",
+          )
+        ).map((s) => ({
+          ...s,
+          canonical_base_url: publicStationUrl(s.canonical_base_url),
+        })),
       );
     if (req.method === "GET" && p === "/run") {
       const id = text(url.searchParams.get("id"));
@@ -648,7 +672,12 @@ export async function api(req, env) {
         `SELECT m.*,s.name,s.canonical_base_url FROM run_metrics m JOIN stations s ON s.id=m.station_id WHERE m.task_id=? AND s.status='approved' AND m.published_at IS NOT NULL`,
         id,
       ).first();
-      return row ? json(row) : json({ error: "未找到任务" }, 404);
+      return row
+        ? json({
+            ...row,
+            canonical_base_url: publicStationUrl(row.canonical_base_url),
+          })
+        : json({ error: "未找到任务" }, 404);
     }
     check(
       req.method === "POST" &&
@@ -740,10 +769,20 @@ export async function api(req, env) {
         ).first(),
         "验证码无效",
       );
+      const stationName = text(b.name);
+      const rawUrl = b.url == null ? "" : String(b.url).trim();
+      const storedUrl = encodeOptionalStationUrl(rawUrl);
+      if (!rawUrl) {
+        const dupName = await query(
+          "SELECT id FROM stations WHERE lower(name)=lower(?) AND status!='rejected'",
+          stationName,
+        ).first();
+        check(!dupName, "已存在同名中转站", 409);
+      }
       await query(
         "INSERT INTO stations(name,canonical_base_url,grant_id) VALUES(?,?,?)",
-        text(b.name),
-        canonical(b.url),
+        stationName,
+        storedUrl,
         grant,
       ).run();
       return json({});
@@ -921,7 +960,8 @@ export async function api(req, env) {
         check(st, "所选站点未通过审核");
         stationId = st.id;
         stationName = st.name;
-        baseUrl = st.canonical_base_url;
+        const stUrl = publicStationUrl(st.canonical_base_url);
+        baseUrl = stUrl || canonicalSelfTestUrl(b.base_url);
       } else {
         baseUrl = canonicalSelfTestUrl(b.base_url);
         stationName = text(b.station_name);
@@ -2025,10 +2065,112 @@ export async function api(req, env) {
     } else check(isAdmin(), "管理令牌无效", 401);
     if (p === "/admin")
       return json(
-        await rows(
-          "SELECT id,name,canonical_base_url,status FROM stations ORDER BY id DESC",
-        ),
+        (
+          await rows(
+            "SELECT id,name,canonical_base_url,status FROM stations ORDER BY id DESC",
+          )
+        ).map((s) => ({
+          ...s,
+          canonical_base_url: publicStationUrl(s.canonical_base_url),
+        })),
       );
+    if (p === "/admin/stations") {
+      const name = text(b.name);
+      const rawUrl = b.url == null ? "" : String(b.url).trim();
+      const storedUrl = encodeOptionalStationUrl(rawUrl);
+      const status = b.status ? text(b.status) : "approved";
+      check(["approved", "pending", "rejected"].includes(status), "站点状态无效");
+      if (!rawUrl) {
+        const dupName = await query(
+          "SELECT id FROM stations WHERE lower(name)=lower(?) AND status!='rejected'",
+          name,
+        ).first();
+        check(!dupName, "已存在同名中转站", 409);
+      } else {
+        const dupUrl = await query(
+          "SELECT id FROM stations WHERE canonical_base_url=?",
+          storedUrl,
+        ).first();
+        check(!dupUrl, "该中转站地址已存在", 409);
+      }
+      const grantId = `admin:${crypto.randomUUID()}`;
+      await db.batch([
+        query(
+          "INSERT INTO email_grants(id,email,expires_at,consumed_at) VALUES(?,?,?,NULL)",
+          grantId,
+          "admin@relaybench.local",
+          now + 300,
+        ),
+        query(
+          "INSERT INTO stations(name,canonical_base_url,grant_id,status) VALUES(?,?,?,?)",
+          name,
+          storedUrl,
+          grantId,
+          status,
+        ),
+      ]);
+      const created = await query(
+        "SELECT id,name,canonical_base_url,status FROM stations WHERE grant_id=?",
+        grantId,
+      ).first();
+      return json({
+        ok: true,
+        station: {
+          ...created,
+          canonical_base_url: publicStationUrl(created.canonical_base_url),
+        },
+      });
+    }
+    if (p === "/admin/stations/update") {
+      const id = num(Number(b.id));
+      const existing = await query(
+        "SELECT id,name,canonical_base_url,status FROM stations WHERE id=?",
+        id,
+      ).first();
+      check(existing, "中转站不存在", 404);
+      const nextName = b.name != null ? text(b.name) : existing.name;
+      const hasUrlField = Object.prototype.hasOwnProperty.call(b, "url");
+      let nextStoredUrl = existing.canonical_base_url;
+      if (hasUrlField) {
+        const rawUrl = b.url == null ? "" : String(b.url).trim();
+        if (!rawUrl) {
+          nextStoredUrl = existing.canonical_base_url.startsWith(NOLINK_PREFIX)
+            ? existing.canonical_base_url
+            : encodeOptionalStationUrl("");
+        } else {
+          nextStoredUrl = canonical(rawUrl);
+          const dupUrl = await query(
+            "SELECT id FROM stations WHERE canonical_base_url=? AND id<>?",
+            nextStoredUrl,
+            id,
+          ).first();
+          check(!dupUrl, "该中转站地址已存在", 409);
+        }
+      }
+      if (!publicStationUrl(nextStoredUrl)) {
+        const dupName = await query(
+          "SELECT id FROM stations WHERE lower(name)=lower(?) AND status!='rejected' AND id<>?",
+          nextName,
+          id,
+        ).first();
+        check(!dupName, "已存在同名中转站", 409);
+      }
+      await query(
+        "UPDATE stations SET name=?, canonical_base_url=? WHERE id=?",
+        nextName,
+        nextStoredUrl,
+        id,
+      ).run();
+      return json({
+        ok: true,
+        station: {
+          id,
+          name: nextName,
+          canonical_base_url: publicStationUrl(nextStoredUrl),
+          status: existing.status,
+        },
+      });
+    }
     if (p === "/admin/runs") {
       const kind = b.type ? text(b.type) : "";
       check(["", "run", "official"].includes(kind), "记录类型无效");

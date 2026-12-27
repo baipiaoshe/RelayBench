@@ -984,4 +984,70 @@ test("验证、审核、导入、重试统计、基准隔离和重复保护", as
   const delSingleRun = await send("admin/runs/delete", { type: "run", task_id: "recent-run-keep" });
   assert.equal(delSingleRun.deleted, 1);
   assert.ok(!(await send("data")).runs.some((r) => r.task_id === "recent-run-keep"));
+
+  // Admin direct station creation (with URL and multiple linkless stations) & update & linkless /apply
+  await send("admin/stations", { name: "Unauthorized" }, 401, "", u1Headers);
+  const directWithUrl = await send("admin/stations", {
+    name: "直录带链中转站",
+    url: "https://direct.example.org/v1/",
+  });
+  assert.equal(directWithUrl.ok, true);
+  assert.equal(directWithUrl.station.canonical_base_url, "https://direct.example.org/v1");
+  assert.equal(directWithUrl.station.status, "approved");
+
+  // Two distinct linkless stations must both succeed without UNIQUE collision and expose empty URL publicly
+  const noLink1 = await send("admin/stations", { name: "无链中转站 A", url: "" });
+  const noLink2 = await send("admin/stations", { name: "无链中转站 B" });
+  assert.equal(noLink1.station.canonical_base_url, "");
+  assert.equal(noLink2.station.canonical_base_url, "");
+  // Duplicate linkless station name is rejected with 409
+  await send("admin/stations", { name: "无链中转站 A", url: "" }, 409);
+
+  // Public /stations & /data expose empty string (never internal nolink:// sentinel)
+  const pubStations = await send("stations");
+  const foundNoLink1 = pubStations.find((s) => s.id === noLink1.station.id);
+  assert.ok(foundNoLink1);
+  assert.equal(foundNoLink1.canonical_base_url, "");
+
+  // /quiz/start bound to a linkless approved station uses the caller's provided base_url
+  const linklessQuiz = await send("quiz/start", {
+    station_id: noLink1.station.id,
+    base_url: "http://127.0.0.1:8317/v1",
+    protocol: "chat",
+    edition: "Standard 01",
+    model: "gemini-4-hydrogen",
+    count: 10,
+  });
+  assert.equal(linklessQuiz.station_id, noLink1.station.id);
+  assert.equal(linklessQuiz.station_name, "无链中转站 A");
+  assert.equal(linklessQuiz.base_url, "http://127.0.0.1:8317/v1");
+
+  // Admin can update station name and clear/add URL
+  const clearedUrl = await send("admin/stations/update", {
+    id: directWithUrl.station.id,
+    name: "直录改无链站",
+    url: "",
+  });
+  assert.equal(clearedUrl.station.name, "直录改无链站");
+  assert.equal(clearedUrl.station.canonical_base_url, "");
+  const addedUrl = await send("admin/stations/update", {
+    id: noLink2.station.id,
+    url: "https://added-later.example.org/v1",
+  });
+  assert.equal(addedUrl.station.canonical_base_url, "https://added-later.example.org/v1");
+
+  // Public /apply also allows optional (empty) URL
+  await send("code", { email: "nolink@example.org" });
+  const nlCode = code;
+  await send("apply", {
+    email: "nolink@example.org",
+    code: nlCode,
+    name: "公开申请无链站",
+    url: "",
+  });
+  const adminListAfterApply = await send("admin", {});
+  const appliedNl = adminListAfterApply.find((s) => s.name === "公开申请无链站");
+  assert.ok(appliedNl);
+  assert.equal(appliedNl.canonical_base_url, "");
+  assert.equal(appliedNl.status, "pending");
 });

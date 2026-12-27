@@ -13,6 +13,7 @@ const $ = (s) => document.querySelector(s),
 
 const LOCAL_ST_KEY = "relaybench_selftest_history";
 const USER_TOKEN_KEY = "relaybench_user_token";
+const ADMIN_TOKEN_KEY = "relaybench_admin_token";
 const ADMIN_PRESET_COOKIE = "relaybench_admin_presets";
 const MODEL_CACHE_INDEX_COOKIE = "relaybench_mc_idx";
 const MODEL_CACHE_PREFIX = "relaybench_mc_";
@@ -151,8 +152,8 @@ function sanitizeAdminPreset(raw) {
   const protocol = ["chat", "responses", "anthropic"].includes(raw?.protocol)
     ? raw.protocol
     : "chat";
-  const count = Math.max(10, Math.min(50, Number(raw?.count) || 10));
-  const maxTokens = Math.max(32, Math.min(32768, Number(raw?.max_tokens) || 2048));
+  const count = Math.max(10, Math.min(50, Number(raw?.count) || 25));
+  const maxTokens = Math.max(32, Math.min(32768, Number(raw?.max_tokens) || 8000));
   const timeout = Math.max(5, Math.min(180, Number(raw?.timeout) || 45));
   const stationName = String(raw?.station_name || "").trim().slice(0, 120);
   const reqModel = String(raw?.requested_model || "").trim().slice(0, 120);
@@ -291,15 +292,23 @@ let data,
   stPage = 1,
   stPageSize = 10,
   communitySelfTests = { items: [], total: 0, page: 1, page_size: 10, total_pages: 1 },
+  adminTab = "selftests",
   adminStStatus = "",
   adminStPage = 1,
   adminStPageSize = 6,
   adminRunsType = "",
   adminRunsPage = 1,
   adminRunsPageSize = 8,
+  adminStationStatus = "",
   adminStationPage = 1,
   activeSelfTestAbort = null,
-  token = "",
+  token = (() => {
+    try {
+      return localStorage.getItem(ADMIN_TOKEN_KEY) || "";
+    } catch {
+      return "";
+    }
+  })(),
   models = [],
   all = [],
   rankedList = [];
@@ -318,6 +327,14 @@ async function call(path, b) {
   const v = await r.json().catch(() => ({}));
   if (!r.ok) throw Error(v.error || `HTTP ${r.status}`);
   return v;
+}
+
+function setAdminToken(tok) {
+  token = String(tok || "").trim();
+  try {
+    if (token) localStorage.setItem(ADMIN_TOKEN_KEY, token);
+    else localStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch {}
 }
 
 function setUserSession(tok, user) {
@@ -1667,7 +1684,7 @@ function renderLeaderboard(list) {
     if (
       q &&
       !r.name.toLowerCase().includes(q) &&
-      !r.canonical_base_url.toLowerCase().includes(q)
+      !(r.canonical_base_url || "").toLowerCase().includes(q)
     )
       return false;
     return true;
@@ -1744,7 +1761,7 @@ function renderLeaderboard(list) {
                       <span class="st-avatar">${esc(r.name.slice(0, 1))}</span>
                       <div>
                         <button class="station-name-btn">${esc(r.name)}</button>
-                        <small>${esc(r.canonical_base_url)}</small>
+                        <small>${r.canonical_base_url ? esc(r.canonical_base_url) : "无公开链接"}</small>
                         ${
                           hasMultiTiers
                             ? `<div><span class="tier-expand-pill ${isExpanded ? "open" : ""}" role="button" tabindex="0" data-expand-station="${esc(expandKey)}" aria-expanded="${isExpanded}">${esc(pillLabel)} <span class="tier-chev">${isExpanded ? "⌃" : "⌄"}</span></span></div>`
@@ -2582,7 +2599,7 @@ function renderScatter(list) {
     <div>
       <div class="bar" style="gap:8px">
         <span class="st-avatar">${esc(selected.name.slice(0, 1))}</span>
-        <div><b>${esc(selected.name)}</b><small>${esc(selected.canonical_base_url)}</small></div>
+        <div><b>${esc(selected.name)}</b><small>${selected.canonical_base_url ? esc(selected.canonical_base_url) : "无公开链接"}</small></div>
       </div>
       <div class="st-kpi-grid" style="margin:14px 0 10px">
         <div class="st-kpi"><div class="k">${model ? "模型得分" : "综合得分"}</div><div class="v">${score(selected.grade)}</div></div>
@@ -2773,7 +2790,7 @@ function openAuthModal(mode = "login", onSuccess = null, notice = "") {
         <div class="st-kpi"><div class="k">${currentUser.is_admin ? "权限边界" : "绑定邮箱"}</div><div class="v mono" style="font-size:13px">${esc(currentUser.is_admin ? "ADMIN_TOKEN（与普通用户隔离）" : currentUser.email)}</div></div>
         <div class="st-kpi"><div class="k">今日提交限额</div><div class="v">${currentUser.is_admin ? "无限制" : `${currentUser.daily_remaining} / ${currentUser.daily_limit}`}</div></div>
       </div>
-      <p class="sub">${currentUser.is_admin ? "管理员模式不受账号每日提交限额与 IP 限流约束；关闭标签页或退出管理即清除内存中的管理令牌。" : `为防止恶意刷提交，每个账号每天最多提交 ${currentUser.daily_limit} 份自测报告，同时启用 IP 级别每日与频次限制。`}</p>
+      <p class="sub">${currentUser.is_admin ? "管理员模式不受账号每日提交限额与 IP 限流约束；管理令牌已缓存在本机浏览器，刷新页面无需重复输入，点击「退出管理模式」即可清除。" : `为防止恶意刷提交，每个账号每天最多提交 ${currentUser.daily_limit} 份自测报告，同时启用 IP 级别每日与频次限制。`}</p>
       <div class="bar" style="margin-top:14px">
         <button type="button" class="dark" id="auth-go-selftest">前往前端自测 →</button>
         <button type="button" class="chip-btn" id="auth-logout-btn">${currentUser.is_admin ? "退出管理模式" : "退出登录"}</button>
@@ -2782,7 +2799,7 @@ function openAuthModal(mode = "login", onSuccess = null, notice = "") {
     $("#auth-go-selftest").onclick = () => openSelfTest(station);
     $("#auth-logout-btn").onclick = async () => {
       if (currentUser.is_admin) {
-        token = "";
+        setAdminToken("");
         await load();
         closeModal();
         return;
@@ -3275,8 +3292,8 @@ function openSelfTest(presetStationId = null, opts = {}) {
   const initTargetModel = initPreset?.target_model || initReqModel;
   const initApiKey = initPreset?.api_key || "";
   const initEdition = initPreset?.edition || defaultEdition;
-  const initCount = initPreset?.count || 10;
-  const initMaxTokens = initPreset?.max_tokens || 2048;
+  const initCount = initPreset?.count || 25;
+  const initMaxTokens = initPreset?.max_tokens || 8000;
   const initTimeout = initPreset?.timeout || 45;
   const initStream = initPreset ? initPreset.stream : true;
   const initEfforts = initPreset ? normalizeEfforts(initPreset.efforts) : [];
@@ -3319,7 +3336,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
           <span>选择已审核中转站（或自定义）</span>
           <select name="station_pick" id="st-station-pick">
             <option value="">自定义 HTTPS 中转站地址</option>
-            ${stations.map((s) => `<option value="${s.id}" ${Number(initStationId) === s.id ? "selected" : ""}>#${s.id} ${esc(s.name)} (${esc(s.canonical_base_url)})</option>`).join("")}
+            ${stations.map((s) => `<option value="${s.id}" ${Number(initStationId) === s.id ? "selected" : ""}>#${s.id} ${esc(s.name)}${s.canonical_base_url ? ` (${esc(s.canonical_base_url)})` : "（无公开链接）"}</option>`).join("")}
           </select>
         </label>
         <label id="st-target-model-wrap" class="${officialMode ? "" : "hidden"}">
@@ -3712,8 +3729,8 @@ function openSelfTest(presetStationId = null, opts = {}) {
       target_model: String(fd.get("target_model") || "").trim() || reqModel,
       api_key: includeKey ? String(fd.get("api_key") || "").trim() : "",
       edition: String(fd.get("edition") || defaultEdition).trim(),
-      count: Number(fd.get("count") || 10),
-      max_tokens: Number(fd.get("max_tokens") || 2048),
+      count: Number(fd.get("count") || 25),
+      max_tokens: Number(fd.get("max_tokens") || 8000),
       timeout: Number(fd.get("timeout") || 45),
       stream: Boolean(f.elements.stream?.checked),
       efforts,
@@ -3776,7 +3793,9 @@ function openSelfTest(presetStationId = null, opts = {}) {
     const st = stations.find((s) => String(s.id) === pick.value);
     if (st) {
       $("#st-station-name").value = st.name;
-      $("#st-base-url").value = st.canonical_base_url;
+      if (st.canonical_base_url) {
+        $("#st-base-url").value = st.canonical_base_url;
+      }
     }
     hydrateModelsFromCookie();
   };
@@ -3784,7 +3803,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
   $("#st-base-url").oninput = () => {
     if (!officialMode && pick.value) {
       const st = stations.find((s) => String(s.id) === pick.value);
-      if (st && $("#st-base-url").value.trim() !== st.canonical_base_url) {
+      if (st && st.canonical_base_url && $("#st-base-url").value.trim() !== st.canonical_base_url) {
         pick.value = "";
       }
     }
@@ -3827,8 +3846,8 @@ function openSelfTest(presetStationId = null, opts = {}) {
     const publishOfficial =
       officialMode && Boolean(f.elements.publish_official?.checked);
     const targetEdition = String(fd.get("edition") || defaultEdition).trim();
-    const count = Math.max(10, Math.min(50, Number(fd.get("count") || 10)));
-    const maxTokens = Math.max(32, Math.min(32768, Number(fd.get("max_tokens") || 2048)));
+    const count = Math.max(10, Math.min(50, Number(fd.get("count") || 25)));
+    const maxTokens = Math.max(32, Math.min(32768, Number(fd.get("max_tokens") || 8000)));
     const timeoutSec = Math.max(5, Math.min(180, Number(fd.get("timeout") || 45)));
     const stream = f.elements.stream.checked;
     const selectedEfforts = getSelectedEfforts();
@@ -4542,11 +4561,11 @@ $("#apply").onclick = () => {
     `<h2>申请收录中转站</h2>
     <form>
       <input name="name" required placeholder="中转站名称">
-      <input name="url" type="url" required placeholder="https://api.example.com/v1">
+      <input name="url" type="url" placeholder="https://api.example.com/v1（可选，留空表示无公开链接）">
       <input name="email" type="email" required placeholder="邮箱">
       <button type="button" id="code">发送验证码</button>
       <input required name="code" placeholder="6 位邮箱验证码">
-      <small>请勿填写 API Key。审核通过后站名与地址将公开。</small>
+      <small>请勿填写 API Key。审核通过后站名将公开，未填地址则显示为「无公开链接」。</small>
       <button class="dark">提交申请</button>
     </form>`,
   );
@@ -4563,26 +4582,46 @@ $("#apply").onclick = () => {
   };
 };
 
-$("#manage").onclick = () => {
-  if (token) return admin();
+function openAdminLogin(errMsg = "") {
   show(
     `<h2>评测管理</h2>
     <form>
-      <input type="password" required placeholder="管理令牌（非模型 Key）">
+      <input type="password" required placeholder="管理令牌（非模型 Key，登录后刷新免重填）">
       <button class="dark">进入</button>
     </form>`,
   );
+  if (errMsg) msg.textContent = errMsg;
   article.querySelector("form").onsubmit = async (e) => {
     e.preventDefault();
-    token = article.querySelector('input[type="password"]').value;
-    await admin();
-    const me = await call("auth/me").catch(() => ({ user: null }));
-    if (me?.user) {
-      currentUser = me.user;
-      syncAuthBtn();
-      if (currentUser.is_admin) loadSelfTests(1, stPageSize);
+    const entered = article.querySelector('input[type="password"]').value;
+    setAdminToken(entered);
+    try {
+      await admin();
+      const me = await call("auth/me").catch(() => ({ user: null }));
+      if (me?.user) {
+        currentUser = me.user;
+        syncAuthBtn();
+        if (currentUser.is_admin) loadSelfTests(1, stPageSize);
+      }
+    } catch (err) {
+      setAdminToken("");
+      throw err;
     }
   };
+}
+
+$("#manage").onclick = async () => {
+  if (token) {
+    try {
+      await admin();
+      return;
+    } catch (err) {
+      setAdminToken("");
+      openAdminLogin(`已保存的管理令牌失效（${err.message}），请重新输入`);
+      return;
+    }
+  }
+  openAdminLogin();
 };
 
 async function manual() {
@@ -4662,442 +4701,686 @@ async function admin() {
     (runsPageRes.older_than_30d_official || 0) +
     (runsPageRes.older_than_30d_selftests || 0);
   const approvedStations = list.filter((s) => s.status === "approved");
-  const pendingCount = stPageRes.pending_count ?? stList.filter((r) => r.status === "pending").length;
-  const stPageSizeStation = 10;
-  const stationTotalPages = Math.max(1, Math.ceil(list.length / stPageSizeStation));
-  if (adminStationPage > stationTotalPages) adminStationPage = stationTotalPages;
-  const stationSlice = list.slice(
-    (adminStationPage - 1) * stPageSizeStation,
-    adminStationPage * stPageSizeStation,
-  );
-  const adminPresets = loadAdminPresets();
+  const pendingStationsCount = list.filter((s) => s.status === "pending").length;
+  const pendingCount =
+    stPageRes.pending_count ?? stList.filter((r) => r.status === "pending").length;
 
-  show(
-    `<h2>导入并发布</h2>
-    <div class="bar" style="margin-bottom:8px">
-      <button type="button" id="manual" class="chip-btn" ${data.suites.length ? "" : "disabled"}>手动录入官方实测</button>
-      <button type="button" id="admin-official-selftest" class="dark">自测上报官方数据</button>
-    </div>
-    <form>
-      <small>选择套件、官方订阅、站点评测、公开题库或私有防作弊题库 JSON（<code>type: "question_bank"</code>，按 <code>sha256</code> 自动去重）。请勿上传密钥。</small>
-      <input type="file" accept=".json" required>
-      <label class="check-inline" style="margin:6px 0">
-        <input type="checkbox" id="admin-import-replace">
-        <span>导入题库时替换旧题（仅清空同可见性 <code>public</code> 或 <code>private</code> 旧题，不影响历史成绩与榜单）</span>
-      </label>
-      <button class="dark">确认导入并公开</button>
-    </form>
-
-    <div class="bar" style="margin-top:14px">
-      <h2 style="margin:0">常用评测配置 <span class="pill-sm info">${adminPresets.length} 条 · 仅存本机 Cookie</span></h2>
-      <div class="push"></div>
-      <button type="button" class="chip-btn" id="admin-preset-import-toggle">粘贴导入配置</button>
-      ${adminPresets.length ? `<button type="button" class="chip-btn" id="admin-preset-clear" style="color:var(--red)">清空本机配置</button>` : ""}
-    </div>
-    <p class="sub">保存常用测试参数与 API Key 到本机 Cookie（仅存当前浏览器，绝不发往后端），点击「复制并重跑」自动填表，Key 也可随时手动修改。</p>
-    <div id="admin-preset-import-box" class="pop-item hidden" style="margin-bottom:8px">
-      <textarea id="admin-preset-json" rows="3" style="width:100%;font-family:monospace;font-size:12px" placeholder='粘贴已复制的配置 JSON（单条对象或数组）'></textarea>
-      <div class="bar" style="margin-top:6px">
-        <button type="button" class="dark" style="padding:5px 11px;font-size:12px" id="admin-preset-import-save">保存到本机 Cookie</button>
-        <button type="button" class="chip-btn" id="admin-preset-import-run">直接填入并重跑</button>
-      </div>
-    </div>
-    ${
-      adminPresets.length
-        ? adminPresets
-            .map(
-              (p) => `<div class="pop-item">
-                <div class="bar">
-                  <b>${esc(p.name)}</b>
-                  <span class="mono" style="color:var(--text-3)">${esc(p.requested_model)}</span>
-                  ${p.api_key ? `<span class="pill-sm ok">Key ${esc(maskKeyPreview(p.api_key))}</span>` : `<span class="pill-sm warn">未存 Key</span>`}
-                  <span class="push"></span>
-                  <button type="button" class="dark" style="padding:4px 10px;font-size:12px" data-preset-run="${esc(p.id)}">复制并重跑</button>
-                  <button type="button" class="chip-btn" data-preset-copy="${esc(p.id)}">复制配置</button>
-                  <button type="button" class="chip-btn" style="color:var(--red)" data-preset-del="${esc(p.id)}">删除</button>
-                </div>
-                <div class="sub" style="margin-top:4px">
-                  <span class="mono">${esc(p.base_url)}</span> · ${esc(p.protocol)} · ${p.count} 题 · ${p.efforts?.length ? `档位 ${esc(p.efforts.join("/"))}` : "默认无分级"} · max_tokens ${p.max_tokens} · 超时 ${p.timeout}s · 批次 ${esc(p.edition)}${p.target_model && p.target_model !== p.requested_model ? ` · 对标 ${esc(p.target_model)}` : ""}
-                </div>
-              </div>`,
-            )
-            .join("")
-        : `<p class="sub">暂无保存配置；可在「自测上报官方数据」或「前端自测」窗口点击「保存配置到 Cookie」，也可点击上方「粘贴导入配置」。</p>`
-    }
-
-    <div class="bar" style="margin-top:14px">
-      <h2 style="margin:0">待审核前端自测队列 <span class="pill-sm ${pendingCount ? "warn" : "ok"}">${pendingCount} 条待审</span></h2>
-      <div class="push"></div>
-      <div class="seg-pills" id="admin-st-filter">
-        <button type="button" data-ast="" class="${adminStStatus === "" ? "active" : ""}">全部</button>
-        <button type="button" data-ast="pending" class="${adminStStatus === "pending" ? "active" : ""}">待审核</button>
-        <button type="button" data-ast="approved" class="${adminStStatus === "approved" ? "active" : ""}">已通过</button>
-        <button type="button" data-ast="rejected" class="${adminStStatus === "rejected" ? "active" : ""}">已拒绝</button>
-      </div>
-    </div>
-    <p class="sub">盲评提交默认不可见；核验提交账号、<code>session_id</code>、公有/私有防作弊分差与模型名一致性后，可「通过并入主榜」「仅公开自测墙」或「拒绝」。</p>
-    ${
-      stList.length
-        ? stList
-            .map((r) => {
-              const mismatch =
-                r.reported_model &&
-                !r.reported_model.toLowerCase().includes(parseModelEffort(r.requested_model).base.toLowerCase());
-              const stCls =
-                r.status === "approved" ? "ok" : r.status === "rejected" ? "err" : "warn";
-              const stLabel = r.promoted_task_id?.startsWith("official:")
-                ? "已发布官方基准"
-                : r.promoted_task_id
-                  ? "已并入主榜"
-                  : r.status === "approved"
-                    ? "已公开"
-                    : r.status === "rejected"
-                      ? "已拒绝"
-                      : "待审核";
-              const ac = r.anti_cheat || null;
-              const flags = ac?.flags || [];
-              const ps = ac?.probe_scores || {};
-              const ab = ac?.abandon_stats || null;
-              const flagPills = [];
-              if (flags.includes("suspected_lookup") || flags.includes("dynamic_drop")) {
-                flagPills.push(`<span class="pill-sm err">⚠ 疑似查表/题库记忆</span>`);
-              }
-              if (flags.includes("context_truncation_suspect")) {
-                flagPills.push(`<span class="pill-sm err">⚠ 疑似多轮上下文截断</span>`);
-              }
-              if (flags.includes("tier_no_scaling_suspect")) {
-                flagPills.push(`<span class="pill-sm warn">⚠ 疑似档位未生效/静默降档</span>`);
-              }
-              if (flags.includes("high_abandon") || r.anti_cheat_flag === "high_abandon") {
-                flagPills.push(`<span class="pill-sm warn">⚠ 高弃考率 (${ab?.abandoned_24h ?? 0}/${ab?.total_24h ?? 0})</span>`);
-              }
-              if (!flagPills.length && r.anti_cheat_flag === "suspected_cheating") {
-                flagPills.push(`<span class="pill-sm err">⚠ 疑似刷题/题库记忆</span>`);
-              } else if (!flagPills.length && (r.private_total > 0 || ac)) {
-                flagPills.push(`<span class="pill-sm ok">防作弊正常</span>`);
-              }
-              return `<div class="pop-item" data-st-card="${esc(r.id)}">
-                <div class="bar">
-                  <b>${esc(r.station_name)}</b>
-                  ${r.effort && r.effort !== "default" ? `<span class="pill-sm info">${esc(r.effort)}</span>` : ""}
-                  <span class="mono" style="color:var(--text-3)">${esc(r.base_url)}</span>
-                  <span class="push"></span>
-                  <span class="pill-sm ${stCls}">${stLabel}</span>
-                </div>
-                <div class="sub" style="margin-top:6px">
-                  提交账号：<b>${esc(r.submitter_name || "—")}</b>${r.submitter_email ? ` (${esc(r.submitter_email)})` : ""}
-                  · 会话：<span class="mono">${esc(r.session_id || "非抽题提交")}</span>
-                  ${r.merkle_root ? ` · Merkle：<span class="mono">#${esc(r.merkle_root.slice(0, 12))}</span>` : ""}
-                  · 批次：${esc(r.edition || "Standard 01")}
-                  · 模型：<span class="mono">${esc(r.requested_model)}</span>${r.reported_model ? ` → <span class="mono ${mismatch ? "rate-warn" : ""}">${esc(r.reported_model)}</span>` : ""}
-                </div>
-                <div class="sub">
-                  得分 <b>${Number(r.score).toFixed(2)}</b>（${r.samples_passed}/${r.samples_total} 通过）
-                  ${
-                    r.private_total > 0 || ac
-                      ? ` · 公有 <b>${r.public_score != null ? Number(r.public_score).toFixed(1) : "—"}</b> / 私有 <b>${r.private_score != null ? Number(r.private_score).toFixed(1) : "—"}</b>${ps.permuted != null ? ` / 选项重排 <b>${Number(ps.permuted).toFixed(1)}</b>` : ""}${ps.dynamic != null ? ` / 动态&拆分 <b>${Number(ps.dynamic).toFixed(1)}</b>` : ""}${ab && ab.total_24h > 0 ? ` · 24h弃考 <b>${ab.abandoned_24h}/${ab.total_24h}</b>` : ""}`
-                      : ""
-                  }
-                  ${flagPills.join(" ")}
-                  · 截断 ${r.truncations} / 异常 ${r.anomalies} / 失败 ${r.failures}
-                  · TTFT ${r.avg_ttft_ms != null ? r.avg_ttft_ms + "ms" : "—"} / 延迟 ${r.avg_latency_ms != null ? r.avg_latency_ms + "ms" : "—"}
-                  · 提交于 ${date(r.created_at).slice(5, 16)}
-                </div>
-                <div class="bar" style="margin-top:8px">
-                  ${
-                    r.merkle_root
-                      ? `<button type="button" class="chip-btn" data-merkle-verify="${esc(r.id)}">核验 Merkle Proof</button>`
-                      : ""
-                  }
-                  ${
-                    r.status === "pending"
-                      ? `${
-                          !r.station_id
-                            ? `<select data-st-bind="${esc(r.id)}" style="padding:4px 8px;font-size:12px">
-                                <option value="">选择并榜目标已审核站点…</option>
-                                ${approvedStations.map((s) => `<option value="${s.id}">#${s.id} ${esc(s.name)}</option>`).join("")}
-                              </select>`
-                            : `<span class="sub">已匹配站点 #${r.station_id}</span>`
-                        }
-                        <button type="button" class="dark" style="padding:5px 11px;font-size:12px" data-st-act="approve_promote" data-st-id="${esc(r.id)}">通过并入主榜</button>
-                        <button type="button" class="chip-btn" data-st-act="approve_official" data-st-id="${esc(r.id)}">发布为官方基准</button>
-                        <button type="button" class="chip-btn" data-st-act="approve" data-st-id="${esc(r.id)}">仅公开自测墙</button>
-                        <button type="button" class="chip-btn" style="color:var(--red)" data-st-act="reject" data-st-id="${esc(r.id)}">拒绝</button>`
-                      : ""
-                  }
-                  <button type="button" class="chip-btn" style="color:var(--red)" data-st-del="${esc(r.id)}">删除记录</button>
-                </div>
-              </div>`;
-            })
-            .join("")
-        : `<p class="sub">当前筛选下暂无前端自测记录</p>`
-    }
-    <div id="admin-st-pager" class="pager"></div>
-
-    <div class="bar" style="margin-top:18px;flex-wrap:wrap">
-      <h2 style="margin:0">跑分记录管理 <span class="pill-sm info">共 ${runsPageRes.total || 0} 条</span></h2>
-      <div class="push"></div>
-      <div class="seg-pills" id="admin-runs-filter">
-        <button type="button" data-art="" class="${adminRunsType === "" ? "active" : ""}">全部</button>
-        <button type="button" data-art="run" class="${adminRunsType === "run" ? "active" : ""}">中转站跑分</button>
-        <button type="button" data-art="official" class="${adminRunsType === "official" ? "active" : ""}">官方基准</button>
-      </div>
-      <button type="button" class="chip-btn" id="admin-prune-30d" style="color:var(--red)" ${oldTotal30d ? "" : "disabled"} title="清理 30 天前的旧中转站跑分、官方基准与自测记录">清理 30 天前旧记录（${oldTotal30d}）</button>
-    </div>
-    <p class="sub">前台跑分记录过多时（总计超过 200 条或单模型超过 20 条）自动只展示近 30 天；此处可逐条删除任意主榜/官方跑分，或一键清理 30 天前旧记录。</p>
-    ${
-      runsList.length
-        ? runsList
-            .map(
-              (r) => `<div class="pop-item">
-                <div class="bar" style="flex-wrap:wrap;gap:6px">
-                  <span class="pill-sm ${r.record_type === "official" ? "warn" : "info"}">${r.record_type === "official" ? "官方基准" : "中转站跑分"}</span>
-                  <b>${esc(r.label)}</b>
-                  <span class="mono" style="color:var(--text-3)">${esc(r.model)}</span>
-                  <span>· <b>${Number(r.score).toFixed(2)}</b> 分</span>
-                  <span class="sub">· ${esc(r.edition)} · ${date(r.ended_at).slice(0, 16)}</span>
-                  <span class="push"></span>
-                  <button type="button" class="chip-btn" style="color:var(--red)" data-del-run-type="${esc(r.record_type)}" data-del-run-id="${esc(String(r.id))}">删除</button>
-                </div>
-              </div>`,
-            )
-            .join("")
-        : `<p class="sub">当前筛选下暂无已公开的跑分记录</p>`
-    }
-    <div id="admin-runs-pager" class="pager"></div>
-
-    <h2 style="margin-top:18px">中转站审核</h2>
-    ${stationSlice
-      .map(
-        (r) =>
-          `<div class="bar" style="margin:8px 0">#${r.id} <b>${esc(r.name)}</b> · <span class="mono">${esc(r.canonical_base_url)}</span> · <span class="pill-sm ${r.status === "approved" ? "ok" : r.status === "rejected" ? "err" : "warn"}">${esc(r.status)}</span><button class="chip-btn" data-review="${r.id}">通过</button><button class="chip-btn" data-review="-${r.id}">拒绝</button></div>`,
-      )
-      .join("")}
-    <div id="admin-station-pager" class="pager"></div>`,
-  );
-  $("#manual").onclick = manual;
-  $("#admin-official-selftest").onclick = () =>
-    openSelfTest(null, { officialMode: true });
-  $("#admin-preset-import-toggle").onclick = () =>
-    $("#admin-preset-import-box").classList.toggle("hidden");
-  if ($("#admin-preset-clear")) {
-    $("#admin-preset-clear").onclick = async () => {
-      saveAdminPresets([]);
-      await admin();
-      msg.textContent = "已清空本机 Cookie 中的全部测试配置";
-    };
-  }
-  $("#admin-preset-import-save").onclick = async () => {
-    const raw = $("#admin-preset-json").value.trim();
-    if (!raw) return (msg.textContent = "请先粘贴配置 JSON");
-    const parsed = JSON.parse(raw);
-    const items = Array.isArray(parsed) ? parsed : [parsed];
-    let lastCount = 0;
-    for (const it of items) {
-      if (!it.base_url || !it.requested_model) throw Error("配置缺少 base_url 或 requested_model");
-      lastCount = upsertAdminPreset(it).count;
-    }
-    await admin();
-    msg.textContent = `已导入 ${items.length} 条配置到本机 Cookie（当前共 ${lastCount} 条）`;
-  };
-  $("#admin-preset-import-run").onclick = () => {
-    const raw = $("#admin-preset-json").value.trim();
-    if (!raw) return (msg.textContent = "请先粘贴配置 JSON");
-    const parsed = JSON.parse(raw);
-    const item = sanitizeAdminPreset(Array.isArray(parsed) ? parsed[0] : parsed);
-    if (!item.base_url || !item.requested_model) throw Error("配置缺少 base_url 或 requested_model");
-    openSelfTest(item.station_id, { officialMode: false, preset: item });
-    msg.textContent = item.api_key
-      ? "已载入配置（含 API Key，可手动修改；顶部可自由切换中转站/官方模式）"
-      : "已载入配置，填入 API Key 即可重跑";
-  };
-  for (const btn of article.querySelectorAll("[data-preset-run]")) {
-    btn.onclick = () => {
-      const p = loadAdminPresets().find((x) => x.id === btn.dataset.presetRun);
-      if (!p) return;
-      openSelfTest(p.station_id, { officialMode: false, preset: p });
-      msg.textContent = p.api_key
-        ? `已载入配置「${p.name}」（已回填 API Key，顶部可自由切换中转站/官方模式）`
-        : `已复制配置「${p.name}」到测试表单，填入 API Key 即可重跑`;
-    };
-  }
-  for (const btn of article.querySelectorAll("[data-preset-copy]")) {
-    btn.onclick = async () => {
-      const p = loadAdminPresets().find((x) => x.id === btn.dataset.presetCopy);
-      if (!p) return;
-      const { api_key, ...sanitized } = p;
-      await copyText(JSON.stringify(sanitized, null, 2));
-      msg.textContent = `已复制配置「${p.name}」的通用脱敏 JSON（不含 API Key）`;
-    };
-  }
-  for (const btn of article.querySelectorAll("[data-preset-del]")) {
-    btn.onclick = async () => {
-      const rest = loadAdminPresets().filter((x) => x.id !== btn.dataset.presetDel);
-      saveAdminPresets(rest);
-      await admin();
-      msg.textContent = "已从本机 Cookie 删除该配置";
-    };
-  }
-  $("#admin-st-filter").onclick = (e) => {
-    const b = e.target.closest("[data-ast]");
-    if (!b) return;
-    adminStStatus = b.dataset.ast;
-    adminStPage = 1;
-    admin();
-  };
-  renderPager($("#admin-st-pager"), {
-    page: stPageRes.page || 1,
-    totalPages: stPageRes.total_pages || 1,
-    total: stPageRes.total || 0,
-    pageSize: adminStPageSize,
-    pageSizes: [6, 10, 20],
-    unit: "条",
-    onPage: (p) => {
-      adminStPage = p;
-      admin();
-    },
-    onSize: (sz) => {
-      adminStPageSize = sz;
-      adminStPage = 1;
-      admin();
-    },
-  });
-  renderPager($("#admin-station-pager"), {
-    page: adminStationPage,
-    totalPages: stationTotalPages,
-    total: list.length,
-    pageSize: stPageSizeStation,
-    unit: "站",
-    onPage: (p) => {
-      adminStationPage = p;
-      admin();
-    },
-  });
-  $("#admin-runs-filter").onclick = (e) => {
-    const b = e.target.closest("[data-art]");
-    if (!b) return;
-    adminRunsType = b.dataset.art;
-    adminRunsPage = 1;
-    admin();
-  };
-  renderPager($("#admin-runs-pager"), {
-    page: runsPageRes.page || 1,
-    totalPages: runsPageRes.total_pages || 1,
-    total: runsPageRes.total || 0,
-    pageSize: adminRunsPageSize,
-    pageSizes: [8, 15, 30],
-    unit: "条",
-    onPage: (p) => {
-      adminRunsPage = p;
-      admin();
-    },
-    onSize: (sz) => {
-      adminRunsPageSize = sz;
-      adminRunsPage = 1;
-      admin();
-    },
-  });
-  $("#admin-prune-30d").onclick = async () => {
-    if (!confirm(`确认永久删除全部 30 天前的旧跑分记录（共 ${oldTotal30d} 条：跑分 ${runsPageRes.older_than_30d_runs || 0}、官方基准 ${runsPageRes.older_than_30d_official || 0}、自测 ${runsPageRes.older_than_30d_selftests || 0}）？此操作不可撤销。`)) {
-      return;
-    }
-    const res = await call("admin/runs/delete", {
-      type: "older_than",
-      days: 30,
-      include_official: true,
-      include_selftests: true,
-    });
-    await load();
-    await admin();
-    msg.textContent = `已清理 30 天前旧记录：中转站跑分 ${res.deleted_runs} 条、官方基准 ${res.deleted_official} 条、自测 ${res.deleted_selftests} 条`;
-  };
-  for (const btn of article.querySelectorAll("[data-del-run-id]")) {
-    btn.onclick = async () => {
-      const rType = btn.dataset.delRunType;
-      const rId = btn.dataset.delRunId;
-      if (!confirm(`确认永久删除该条${rType === "official" ? "官方基准" : "中转站跑分"}记录（ID: ${rId}）？`)) {
-        return;
-      }
-      await call("admin/runs/delete", {
-        type: rType,
-        ...(rType === "run" ? { task_id: rId } : { id: Number(rId) }),
-      });
-      await load();
-      await admin();
-      msg.textContent = "已删除该条跑分记录并刷新榜单";
-    };
-  }
-  for (const btn of article.querySelectorAll("[data-st-del]")) {
-    btn.onclick = async () => {
-      const stId = btn.dataset.stDel;
-      if (!confirm(`确认删除该条自测记录（${stId}）？如已并入主榜或官方基准也将同步移除。`)) {
-        return;
-      }
-      await call("admin/runs/delete", { type: "selftest", id: stId, cascade: true });
-      await load();
-      await admin();
-      msg.textContent = "已删除该条自测记录";
-    };
-  }
-  article.querySelector("form").onsubmit = async (e) => {
-    e.preventDefault();
-    const payload = JSON.parse(
-      await article.querySelector('input[type="file"]').files[0].text(),
+  const renderAdmin = () => {
+    const adminPresets = loadAdminPresets();
+    const filteredStations = adminStationStatus
+      ? list.filter((s) => s.status === adminStationStatus)
+      : list;
+    const stPageSizeStation = 10;
+    const stationTotalPages = Math.max(
+      1,
+      Math.ceil(filteredStations.length / stPageSizeStation),
     );
-    const replaceChecked = Boolean($("#admin-import-replace")?.checked);
-    if (payload?.type === "question_bank" && replaceChecked) {
-      payload.replace = true;
+    if (adminStationPage > stationTotalPages) adminStationPage = stationTotalPages;
+    const stationSlice = filteredStations.slice(
+      (adminStationPage - 1) * stPageSizeStation,
+      adminStationPage * stPageSizeStation,
+    );
+
+    const tabsMeta = [
+      {
+        id: "selftests",
+        label: "待审自测",
+        badge: pendingCount > 0 ? pendingCount : stPageRes.total || 0,
+        warn: pendingCount > 0,
+      },
+      {
+        id: "stations",
+        label: "中转站管理",
+        badge: pendingStationsCount > 0 ? `${pendingStationsCount} 待审` : list.length,
+        warn: pendingStationsCount > 0,
+      },
+      {
+        id: "runs",
+        label: "跑分记录",
+        badge: runsPageRes.total || 0,
+        warn: false,
+      },
+      {
+        id: "import",
+        label: "数据与题库导入",
+        badge: bankInfo.total || 0,
+        warn: false,
+      },
+      {
+        id: "presets",
+        label: "常用配置",
+        badge: adminPresets.length,
+        warn: false,
+      },
+    ];
+
+    let panelHtml = "";
+
+    if (adminTab === "selftests") {
+      panelHtml = `
+        <div class="bar" style="flex-wrap:wrap">
+          <div>
+            <h3 style="margin:0">待审核前端自测队列 <span class="pill-sm ${pendingCount ? "warn" : "ok"}">${pendingCount} 条待审</span></h3>
+            <p class="sub">核验提交账号、<code>session_id</code>、公有/私有防作弊分差与模型名一致性后，可「通过并入主榜」「发布为官方基准」「仅公开自测墙」或「拒绝」。</p>
+          </div>
+          <div class="push"></div>
+          <div class="seg-pills" id="admin-st-filter">
+            <button type="button" data-ast="" class="${adminStStatus === "" ? "active" : ""}">全部</button>
+            <button type="button" data-ast="pending" class="${adminStStatus === "pending" ? "active" : ""}">待审核</button>
+            <button type="button" data-ast="approved" class="${adminStStatus === "approved" ? "active" : ""}">已通过</button>
+            <button type="button" data-ast="rejected" class="${adminStStatus === "rejected" ? "active" : ""}">已拒绝</button>
+          </div>
+        </div>
+        ${
+          stList.length
+            ? stList
+                .map((r) => {
+                  const mismatch =
+                    r.reported_model &&
+                    !r.reported_model
+                      .toLowerCase()
+                      .includes(parseModelEffort(r.requested_model).base.toLowerCase());
+                  const stCls =
+                    r.status === "approved"
+                      ? "ok"
+                      : r.status === "rejected"
+                        ? "err"
+                        : "warn";
+                  const stLabel = r.promoted_task_id?.startsWith("official:")
+                    ? "已发布官方基准"
+                    : r.promoted_task_id
+                      ? "已并入主榜"
+                      : r.status === "approved"
+                        ? "已公开"
+                        : r.status === "rejected"
+                          ? "已拒绝"
+                          : "待审核";
+                  const ac = r.anti_cheat || null;
+                  const flags = ac?.flags || [];
+                  const ps = ac?.probe_scores || {};
+                  const ab = ac?.abandon_stats || null;
+                  const flagPills = [];
+                  if (flags.includes("suspected_lookup") || flags.includes("dynamic_drop")) {
+                    flagPills.push(`<span class="pill-sm err">⚠ 疑似查表/题库记忆</span>`);
+                  }
+                  if (flags.includes("context_truncation_suspect")) {
+                    flagPills.push(`<span class="pill-sm err">⚠ 疑似多轮上下文截断</span>`);
+                  }
+                  if (flags.includes("tier_no_scaling_suspect")) {
+                    flagPills.push(`<span class="pill-sm warn">⚠ 疑似档位未生效/静默降档</span>`);
+                  }
+                  if (flags.includes("high_abandon") || r.anti_cheat_flag === "high_abandon") {
+                    flagPills.push(
+                      `<span class="pill-sm warn">⚠ 高弃考率 (${ab?.abandoned_24h ?? 0}/${ab?.total_24h ?? 0})</span>`,
+                    );
+                  }
+                  if (!flagPills.length && r.anti_cheat_flag === "suspected_cheating") {
+                    flagPills.push(`<span class="pill-sm err">⚠ 疑似刷题/题库记忆</span>`);
+                  } else if (!flagPills.length && (r.private_total > 0 || ac)) {
+                    flagPills.push(`<span class="pill-sm ok">防作弊正常</span>`);
+                  }
+                  return `<div class="pop-item" data-st-card="${esc(r.id)}">
+                    <div class="bar">
+                      <b>${esc(r.station_name)}</b>
+                      ${r.effort && r.effort !== "default" ? `<span class="pill-sm info">${esc(r.effort)}</span>` : ""}
+                      <span class="mono" style="color:var(--text-3)">${esc(r.base_url)}</span>
+                      <span class="push"></span>
+                      <span class="pill-sm ${stCls}">${stLabel}</span>
+                    </div>
+                    <div class="sub" style="margin-top:6px">
+                      提交账号：<b>${esc(r.submitter_name || "—")}</b>${r.submitter_email ? ` (${esc(r.submitter_email)})` : ""}
+                      · 会话：<span class="mono">${esc(r.session_id || "非抽题提交")}</span>
+                      ${r.merkle_root ? ` · Merkle：<span class="mono">#${esc(r.merkle_root.slice(0, 12))}</span>` : ""}
+                      · 批次：${esc(r.edition || "Standard 01")}
+                      · 模型：<span class="mono">${esc(r.requested_model)}</span>${r.reported_model ? ` → <span class="mono ${mismatch ? "rate-warn" : ""}">${esc(r.reported_model)}</span>` : ""}
+                    </div>
+                    <div class="sub">
+                      得分 <b>${Number(r.score).toFixed(2)}</b>（${r.samples_passed}/${r.samples_total} 通过）
+                      ${
+                        r.private_total > 0 || ac
+                          ? ` · 公有 <b>${r.public_score != null ? Number(r.public_score).toFixed(1) : "—"}</b> / 私有 <b>${r.private_score != null ? Number(r.private_score).toFixed(1) : "—"}</b>${ps.permuted != null ? ` / 选项重排 <b>${Number(ps.permuted).toFixed(1)}</b>` : ""}${ps.dynamic != null ? ` / 动态&拆分 <b>${Number(ps.dynamic).toFixed(1)}</b>` : ""}${ab && ab.total_24h > 0 ? ` · 24h弃考 <b>${ab.abandoned_24h}/${ab.total_24h}</b>` : ""}`
+                          : ""
+                      }
+                      ${flagPills.join(" ")}
+                      · 截断 ${r.truncations} / 异常 ${r.anomalies} / 失败 ${r.failures}
+                      · TTFT ${r.avg_ttft_ms != null ? r.avg_ttft_ms + "ms" : "—"} / 延迟 ${r.avg_latency_ms != null ? r.avg_latency_ms + "ms" : "—"}
+                      · 提交于 ${date(r.created_at).slice(5, 16)}
+                    </div>
+                    <div class="bar" style="margin-top:8px">
+                      ${
+                        r.merkle_root
+                          ? `<button type="button" class="chip-btn" data-merkle-verify="${esc(r.id)}">核验 Merkle Proof</button>`
+                          : ""
+                      }
+                      ${
+                        r.status === "pending"
+                          ? `${
+                              !r.station_id
+                                ? `<select data-st-bind="${esc(r.id)}" style="padding:4px 8px;font-size:12px">
+                                    <option value="">选择并榜目标已审核站点…</option>
+                                    ${approvedStations.map((s) => `<option value="${s.id}">#${s.id} ${esc(s.name)}</option>`).join("")}
+                                  </select>`
+                                : `<span class="sub">已匹配站点 #${r.station_id}</span>`
+                            }
+                            <button type="button" class="dark" style="padding:5px 11px;font-size:12px" data-st-act="approve_promote" data-st-id="${esc(r.id)}">通过并入主榜</button>
+                            <button type="button" class="chip-btn" data-st-act="approve_official" data-st-id="${esc(r.id)}">发布为官方基准</button>
+                            <button type="button" class="chip-btn" data-st-act="approve" data-st-id="${esc(r.id)}">仅公开自测墙</button>
+                            <button type="button" class="chip-btn" style="color:var(--red)" data-st-act="reject" data-st-id="${esc(r.id)}">拒绝</button>`
+                          : ""
+                      }
+                      <button type="button" class="chip-btn" style="color:var(--red)" data-st-del="${esc(r.id)}">删除记录</button>
+                    </div>
+                  </div>`;
+                })
+                .join("")
+            : `<p class="empty">当前筛选下暂无前端自测记录</p>`
+        }
+        <div id="admin-st-pager" class="pager"></div>
+      `;
+    } else if (adminTab === "stations") {
+      panelHtml = `
+        <div class="admin-card">
+          <h3>直接添加中转站</h3>
+          <p class="sub" style="margin-top:0">无需邮箱验证即可录入中转站。地址可留空，表示「无公开链接」（自测时仍可手动填写目标测试地址并绑定至该站点）。</p>
+          <form id="admin-add-station-form">
+            <div class="admin-inline-grid">
+              <label>
+                <span>中转站名称 *</span>
+                <input name="name" required maxlength="120" placeholder="例如：某中转站 / 内部渠道 A" />
+              </label>
+              <label>
+                <span>公开 API 地址（可选）</span>
+                <input name="url" type="url" maxlength="120" placeholder="https://api.example.com/v1（留空=无公开链接）" />
+              </label>
+              <label>
+                <span>初始状态</span>
+                <select name="status">
+                  <option value="approved" selected>直接通过 (approved)</option>
+                  <option value="pending">待审核 (pending)</option>
+                </select>
+              </label>
+              <button type="submit" class="dark">添加中转站</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="bar" style="flex-wrap:wrap">
+          <h3 style="margin:0">中转站列表 <span class="pill-sm info">共 ${filteredStations.length} 站</span></h3>
+          <div class="push"></div>
+          <div class="seg-pills" id="admin-station-filter">
+            <button type="button" data-astat="" class="${adminStationStatus === "" ? "active" : ""}">全部 (${list.length})</button>
+            <button type="button" data-astat="approved" class="${adminStationStatus === "approved" ? "active" : ""}">已通过</button>
+            <button type="button" data-astat="pending" class="${adminStationStatus === "pending" ? "active" : ""}">待审核 (${pendingStationsCount})</button>
+            <button type="button" data-astat="rejected" class="${adminStationStatus === "rejected" ? "active" : ""}">已拒绝</button>
+          </div>
+        </div>
+        ${
+          stationSlice.length
+            ? stationSlice
+                .map(
+                  (r) => `<div class="admin-station-row" data-station-row="${r.id}">
+                    <div class="bar" style="flex-wrap:wrap;gap:8px">
+                      <span class="mono" style="color:var(--text-3)">#${r.id}</span>
+                      <b>${esc(r.name)}</b>
+                      ${
+                        r.canonical_base_url
+                          ? `<span class="mono" style="color:var(--text-2)">${esc(r.canonical_base_url)}</span>`
+                          : `<span class="pill-sm">无公开链接</span>`
+                      }
+                      <span class="pill-sm ${r.status === "approved" ? "ok" : r.status === "rejected" ? "err" : "warn"}">${esc(r.status)}</span>
+                      <span class="push"></span>
+                      <button type="button" class="chip-btn" data-station-edit-toggle="${r.id}">编辑</button>
+                      <button type="button" class="chip-btn" data-review="${r.id}" ${r.status === "approved" ? "disabled" : ""}>通过</button>
+                      <button type="button" class="chip-btn" style="color:var(--red)" data-review="-${r.id}" ${r.status === "rejected" ? "disabled" : ""}>拒绝</button>
+                    </div>
+                    <div class="admin-station-edit hidden" data-station-edit-box="${r.id}">
+                      <input type="text" data-edit-name="${r.id}" maxlength="120" value="${esc(r.name)}" placeholder="中转站名称" />
+                      <input type="url" data-edit-url="${r.id}" maxlength="120" value="${esc(r.canonical_base_url || "")}" placeholder="https://api.example.com/v1（清空表示无公开链接）" />
+                      <button type="button" class="dark" style="padding:6px 12px;font-size:12.5px" data-station-edit-save="${r.id}">保存</button>
+                      <button type="button" class="chip-btn" data-station-edit-cancel="${r.id}">取消</button>
+                    </div>
+                  </div>`,
+                )
+                .join("")
+            : `<p class="empty">当前筛选下暂无中转站</p>`
+        }
+        <div id="admin-station-pager" class="pager"></div>
+      `;
+    } else if (adminTab === "runs") {
+      panelHtml = `
+        <div class="bar" style="flex-wrap:wrap">
+          <div>
+            <h3 style="margin:0">跑分记录管理 <span class="pill-sm info">共 ${runsPageRes.total || 0} 条</span></h3>
+            <p class="sub">前台跑分记录过多时（总计超 200 条或单模型超 20 条）自动只展示近 30 天；此处可逐条删除任意主榜/官方跑分或一键清理 30 天前旧记录。</p>
+          </div>
+          <div class="push"></div>
+          <div class="seg-pills" id="admin-runs-filter">
+            <button type="button" data-art="" class="${adminRunsType === "" ? "active" : ""}">全部</button>
+            <button type="button" data-art="run" class="${adminRunsType === "run" ? "active" : ""}">中转站跑分</button>
+            <button type="button" data-art="official" class="${adminRunsType === "official" ? "active" : ""}">官方基准</button>
+          </div>
+          <button type="button" class="chip-btn" id="admin-prune-30d" style="color:var(--red)" ${oldTotal30d ? "" : "disabled"} title="清理 30 天前的旧中转站跑分、官方基准与自测记录">清理 30 天前旧记录（${oldTotal30d}）</button>
+        </div>
+        ${
+          runsList.length
+            ? runsList
+                .map(
+                  (r) => `<div class="pop-item">
+                    <div class="bar" style="flex-wrap:wrap;gap:6px">
+                      <span class="pill-sm ${r.record_type === "official" ? "warn" : "info"}">${r.record_type === "official" ? "官方基准" : "中转站跑分"}</span>
+                      <b>${esc(r.label)}</b>
+                      <span class="mono" style="color:var(--text-3)">${esc(r.model)}</span>
+                      <span>· <b>${Number(r.score).toFixed(2)}</b> 分</span>
+                      <span class="sub">· ${esc(r.edition)} · ${date(r.ended_at).slice(0, 16)}</span>
+                      <span class="push"></span>
+                      <button type="button" class="chip-btn" style="color:var(--red)" data-del-run-type="${esc(r.record_type)}" data-del-run-id="${esc(String(r.id))}">删除</button>
+                    </div>
+                  </div>`,
+                )
+                .join("")
+            : `<p class="empty">当前筛选下暂无已公开的跑分记录</p>`
+        }
+        <div id="admin-runs-pager" class="pager"></div>
+      `;
+    } else if (adminTab === "import") {
+      panelHtml = `
+        <div class="admin-card">
+          <h3>导入数据与题库 JSON</h3>
+          <p class="sub" style="margin-top:0">当前线上题库：公开 <b>${bankInfo.total || 0}</b> 题${bankInfo.private_count ? ` · 私有防作弊 <b>${bankInfo.private_count}</b> 题（绝不对外公开）` : ""}。支持导入套件、官方订阅、站点评测、公开题库或私有题库 JSON（<code>type: "question_bank"</code>，按 <code>sha256</code> 自动去重）。请勿上传密钥。</p>
+          <form id="admin-import-form">
+            <input type="file" accept=".json" required>
+            <label class="check-inline" style="margin:6px 0">
+              <input type="checkbox" id="admin-import-replace">
+              <span>导入题库时替换旧题（仅清空同可见性 <code>public</code> 或 <code>private</code> 旧题，不影响历史成绩与榜单）</span>
+            </label>
+            <div>
+              <button class="dark">确认导入</button>
+            </div>
+          </form>
+        </div>
+      `;
+    } else if (adminTab === "presets") {
+      panelHtml = `
+        <div class="bar" style="flex-wrap:wrap">
+          <div>
+            <h3 style="margin:0">常用评测配置 <span class="pill-sm info">${adminPresets.length} 条 · 仅存本机 Cookie</span></h3>
+            <p class="sub">保存常用测试参数与 API Key 到本机 Cookie（仅存当前浏览器，绝不发往后端；通用不区分官方/中转站），点击「复制并重跑」自动填表。</p>
+          </div>
+          <div class="push"></div>
+          <button type="button" class="chip-btn" id="admin-preset-import-toggle">粘贴导入配置</button>
+          ${adminPresets.length ? `<button type="button" class="chip-btn" id="admin-preset-clear" style="color:var(--red)">清空本机配置</button>` : ""}
+        </div>
+        <div id="admin-preset-import-box" class="pop-item hidden">
+          <textarea id="admin-preset-json" rows="3" style="width:100%;font-family:monospace;font-size:12px" placeholder='粘贴已复制的配置 JSON（单条对象或数组）'></textarea>
+          <div class="bar" style="margin-top:6px">
+            <button type="button" class="dark" style="padding:5px 11px;font-size:12px" id="admin-preset-import-save">保存到本机 Cookie</button>
+            <button type="button" class="chip-btn" id="admin-preset-import-run">直接填入并重跑</button>
+          </div>
+        </div>
+        ${
+          adminPresets.length
+            ? adminPresets
+                .map(
+                  (p) => `<div class="pop-item">
+                    <div class="bar" style="flex-wrap:wrap;gap:6px">
+                      <b>${esc(p.name)}</b>
+                      <span class="mono" style="color:var(--text-3)">${esc(p.requested_model)}</span>
+                      ${p.api_key ? `<span class="pill-sm ok">Key ${esc(maskKeyPreview(p.api_key))}</span>` : `<span class="pill-sm warn">未存 Key</span>`}
+                      <span class="push"></span>
+                      <button type="button" class="dark" style="padding:4px 10px;font-size:12px" data-preset-run="${esc(p.id)}">复制并重跑</button>
+                      <button type="button" class="chip-btn" data-preset-copy="${esc(p.id)}">复制配置</button>
+                      <button type="button" class="chip-btn" style="color:var(--red)" data-preset-del="${esc(p.id)}">删除</button>
+                    </div>
+                    <div class="sub" style="margin-top:4px">
+                      <span class="mono">${esc(p.base_url)}</span> · ${esc(p.protocol)} · ${p.count} 题 · ${p.efforts?.length ? `档位 ${esc(p.efforts.join("/"))}` : "默认无分级"} · max_tokens ${p.max_tokens} · 超时 ${p.timeout}s · 批次 ${esc(p.edition)}${p.target_model && p.target_model !== p.requested_model ? ` · 对标 ${esc(p.target_model)}` : ""}
+                    </div>
+                  </div>`,
+                )
+                .join("")
+            : `<p class="empty">暂无保存配置；可在「自测上报官方数据」或「前端自测」窗口点击「保存配置到 Cookie」，也可点击上方「粘贴导入配置」。</p>`
+        }
+      `;
     }
-    const res = await call("import", payload);
-    await load();
-    await admin();
-    msg.textContent =
-      payload?.type === "question_bank"
-        ? res?.replaced
-          ? `题库已替换（${res.visibility}）：清空旧题 ${res.deleted_old} 道，导入新题 ${res.imported} 道（去重跳过 ${res.skipped_duplicates} 道）`
-          : `题库已增量导入（${res.visibility}）：新增 ${res.imported} 道（去重跳过 ${res.skipped_duplicates} 道）`
-        : "发布成功";
+
+    show(`
+      <div class="admin-header">
+        <h2>评测管理中心</h2>
+        <div class="admin-header-actions">
+          <button type="button" id="admin-official-selftest" class="dark">自测上报官方数据</button>
+          <button type="button" id="manual" class="chip-btn" ${data.suites.length ? "" : "disabled"}>手动录入官方实测</button>
+          <button type="button" id="admin-logout-inline" class="chip-btn" style="color:var(--red)">退出管理</button>
+        </div>
+      </div>
+      <div class="admin-tabs" id="admin-tabs" role="tablist">
+        ${tabsMeta
+          .map(
+            (t) => `<button type="button" role="tab" aria-selected="${adminTab === t.id}" class="admin-tab-btn ${adminTab === t.id ? "active" : ""}" data-admin-tab="${t.id}">
+              <span>${esc(t.label)}</span>
+              <span class="admin-tab-badge ${t.warn ? "warn" : ""}">${esc(String(t.badge))}</span>
+            </button>`,
+          )
+          .join("")}
+      </div>
+      <div class="admin-panel">${panelHtml}</div>
+    `);
+
+    // Header actions
+    $("#manual").onclick = manual;
+    $("#admin-official-selftest").onclick = () =>
+      openSelfTest(null, { officialMode: true });
+    $("#admin-logout-inline").onclick = async () => {
+      setAdminToken("");
+      await load();
+      closeModal();
+    };
+    $("#admin-tabs").onclick = (e) => {
+      const btn = e.target.closest("[data-admin-tab]");
+      if (!btn || btn.dataset.adminTab === adminTab) return;
+      adminTab = btn.dataset.adminTab;
+      renderAdmin();
+    };
+
+    // Tab 1: Self-tests queue bindings
+    if (adminTab === "selftests") {
+      $("#admin-st-filter").onclick = (e) => {
+        const b = e.target.closest("[data-ast]");
+        if (!b) return;
+        adminStStatus = b.dataset.ast;
+        adminStPage = 1;
+        admin();
+      };
+      renderPager($("#admin-st-pager"), {
+        page: stPageRes.page || 1,
+        totalPages: stPageRes.total_pages || 1,
+        total: stPageRes.total || 0,
+        pageSize: adminStPageSize,
+        pageSizes: [6, 10, 20],
+        unit: "条",
+        onPage: (p) => {
+          adminStPage = p;
+          admin();
+        },
+        onSize: (sz) => {
+          adminStPageSize = sz;
+          adminStPage = 1;
+          admin();
+        },
+      });
+      for (const btn of article.querySelectorAll("[data-merkle-verify]")) {
+        btn.onclick = async () => {
+          const proofRes = await call("admin/merkle-proof", {
+            id: btn.dataset.merkleVerify,
+            slot_index: 0,
+          });
+          msg.textContent = proofRes.verified
+            ? `✓ Merkle Proof 校验通过！结果根 #${proofRes.result_merkle_root.slice(0, 14)}（共 ${proofRes.total_leaves} 叶，路径深度 ${proofRes.proof.length}）`
+            : "⚠ Merkle Proof 校验失败";
+        };
+      }
+      for (const btn of article.querySelectorAll("[data-st-act]")) {
+        btn.onclick = async () => {
+          const id = btn.dataset.stId;
+          const action = btn.dataset.stAct;
+          const sel = article.querySelector(`[data-st-bind="${CSS.escape(id)}"]`);
+          const station_id = sel && sel.value ? Number(sel.value) : undefined;
+          await call("admin/selftests/review", { id, action, station_id });
+          await load();
+          await admin();
+          msg.textContent =
+            action === "approve_promote"
+              ? "已审核通过并直接并入主排行榜"
+              : action === "approve_official"
+                ? "已审核通过并发布为官方基准对照数据"
+                : action === "approve"
+                  ? "已审核通过并公开至自测墙"
+                  : "已拒绝并归档";
+        };
+      }
+      for (const btn of article.querySelectorAll("[data-st-del]")) {
+        btn.onclick = async () => {
+          const stId = btn.dataset.stDel;
+          if (!confirm(`确认删除该条自测记录（${stId}）？如已并入主榜或官方基准也将同步移除。`)) {
+            return;
+          }
+          await call("admin/runs/delete", { type: "selftest", id: stId, cascade: true });
+          await load();
+          await admin();
+          msg.textContent = "已删除该条自测记录";
+        };
+      }
+    }
+
+    // Tab 2: Stations management bindings
+    if (adminTab === "stations") {
+      $("#admin-add-station-form").onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const name = String(fd.get("name") || "").trim();
+        const url = String(fd.get("url") || "").trim();
+        const status = String(fd.get("status") || "approved");
+        const res = await call("admin/stations", { name, url, status });
+        await load();
+        await admin();
+        msg.textContent = `已添加中转站 #${res.station.id}「${res.station.name}」${res.station.canonical_base_url ? `（${res.station.canonical_base_url}）` : "（无公开链接）"}`;
+      };
+      $("#admin-station-filter").onclick = (e) => {
+        const b = e.target.closest("[data-astat]");
+        if (!b) return;
+        adminStationStatus = b.dataset.astat;
+        adminStationPage = 1;
+        renderAdmin();
+      };
+      renderPager($("#admin-station-pager"), {
+        page: adminStationPage,
+        totalPages: stationTotalPages,
+        total: filteredStations.length,
+        pageSize: stPageSizeStation,
+        unit: "站",
+        onPage: (p) => {
+          adminStationPage = p;
+          renderAdmin();
+        },
+      });
+      for (const btn of article.querySelectorAll("[data-review]")) {
+        btn.onclick = async () => {
+          const id = +btn.dataset.review;
+          await call("review", {
+            id: Math.abs(id),
+            status: id > 0 ? "approved" : "rejected",
+          });
+          await load();
+          await admin();
+          msg.textContent = id > 0 ? `已审核通过站点 #${id}` : `已拒绝站点 #${Math.abs(id)}`;
+        };
+      }
+      for (const btn of article.querySelectorAll("[data-station-edit-toggle]")) {
+        btn.onclick = () => {
+          const sid = btn.dataset.stationEditToggle;
+          const box = article.querySelector(`[data-station-edit-box="${CSS.escape(sid)}"]`);
+          if (box) box.classList.toggle("hidden");
+        };
+      }
+      for (const btn of article.querySelectorAll("[data-station-edit-cancel]")) {
+        btn.onclick = () => {
+          const sid = btn.dataset.stationEditCancel;
+          const box = article.querySelector(`[data-station-edit-box="${CSS.escape(sid)}"]`);
+          if (box) box.classList.add("hidden");
+        };
+      }
+      for (const btn of article.querySelectorAll("[data-station-edit-save]")) {
+        btn.onclick = async () => {
+          const sid = Number(btn.dataset.stationEditSave);
+          const nameInp = article.querySelector(`[data-edit-name="${sid}"]`);
+          const urlInp = article.querySelector(`[data-edit-url="${sid}"]`);
+          const res = await call("admin/stations/update", {
+            id: sid,
+            name: String(nameInp?.value || "").trim(),
+            url: String(urlInp?.value || "").trim(),
+          });
+          await load();
+          await admin();
+          msg.textContent = `已更新站点 #${sid}「${res.station.name}」${res.station.canonical_base_url ? `（${res.station.canonical_base_url}）` : "（无公开链接）"}`;
+        };
+      }
+    }
+
+    // Tab 3: Runs management bindings
+    if (adminTab === "runs") {
+      $("#admin-runs-filter").onclick = (e) => {
+        const b = e.target.closest("[data-art]");
+        if (!b) return;
+        adminRunsType = b.dataset.art;
+        adminRunsPage = 1;
+        admin();
+      };
+      renderPager($("#admin-runs-pager"), {
+        page: runsPageRes.page || 1,
+        totalPages: runsPageRes.total_pages || 1,
+        total: runsPageRes.total || 0,
+        pageSize: adminRunsPageSize,
+        pageSizes: [8, 15, 30],
+        unit: "条",
+        onPage: (p) => {
+          adminRunsPage = p;
+          admin();
+        },
+        onSize: (sz) => {
+          adminRunsPageSize = sz;
+          adminRunsPage = 1;
+          admin();
+        },
+      });
+      $("#admin-prune-30d").onclick = async () => {
+        if (
+          !confirm(
+            `确认永久删除全部 30 天前的旧跑分记录（共 ${oldTotal30d} 条：跑分 ${runsPageRes.older_than_30d_runs || 0}、官方基准 ${runsPageRes.older_than_30d_official || 0}、自测 ${runsPageRes.older_than_30d_selftests || 0}）？此操作不可撤销。`,
+          )
+        ) {
+          return;
+        }
+        const res = await call("admin/runs/delete", {
+          type: "older_than",
+          days: 30,
+          include_official: true,
+          include_selftests: true,
+        });
+        await load();
+        await admin();
+        msg.textContent = `已清理 30 天前旧记录：中转站跑分 ${res.deleted_runs} 条、官方基准 ${res.deleted_official} 条、自测 ${res.deleted_selftests} 条`;
+      };
+      for (const btn of article.querySelectorAll("[data-del-run-id]")) {
+        btn.onclick = async () => {
+          const rType = btn.dataset.delRunType;
+          const rId = btn.dataset.delRunId;
+          if (
+            !confirm(
+              `确认永久删除该条${rType === "official" ? "官方基准" : "中转站跑分"}记录（ID: ${rId}）？`,
+            )
+          ) {
+            return;
+          }
+          await call("admin/runs/delete", {
+            type: rType,
+            ...(rType === "run" ? { task_id: rId } : { id: Number(rId) }),
+          });
+          await load();
+          await admin();
+          msg.textContent = "已删除该条跑分记录并刷新榜单";
+        };
+      }
+    }
+
+    // Tab 4: JSON import bindings
+    if (adminTab === "import") {
+      $("#admin-import-form").onsubmit = async (e) => {
+        e.preventDefault();
+        const payload = JSON.parse(
+          await e.target.querySelector('input[type="file"]').files[0].text(),
+        );
+        const replaceChecked = Boolean($("#admin-import-replace")?.checked);
+        if (payload?.type === "question_bank" && replaceChecked) {
+          payload.replace = true;
+        }
+        const res = await call("import", payload);
+        await load();
+        await admin();
+        msg.textContent =
+          payload?.type === "question_bank"
+            ? res?.replaced
+              ? `题库已替换（${res.visibility}）：清空旧题 ${res.deleted_old} 道，导入新题 ${res.imported} 道（去重跳过 ${res.skipped_duplicates} 道）`
+              : `题库已增量导入（${res.visibility}）：新增 ${res.imported} 道（去重跳过 ${res.skipped_duplicates} 道）`
+            : "发布成功";
+      };
+    }
+
+    // Tab 5: Cookie presets bindings
+    if (adminTab === "presets") {
+      $("#admin-preset-import-toggle").onclick = () =>
+        $("#admin-preset-import-box").classList.toggle("hidden");
+      if ($("#admin-preset-clear")) {
+        $("#admin-preset-clear").onclick = async () => {
+          saveAdminPresets([]);
+          renderAdmin();
+          msg.textContent = "已清空本机 Cookie 中的全部测试配置";
+        };
+      }
+      $("#admin-preset-import-save").onclick = async () => {
+        const raw = $("#admin-preset-json").value.trim();
+        if (!raw) return (msg.textContent = "请先粘贴配置 JSON");
+        const parsed = JSON.parse(raw);
+        const items = Array.isArray(parsed) ? parsed : [parsed];
+        let lastCount = 0;
+        for (const it of items) {
+          if (!it.base_url || !it.requested_model)
+            throw Error("配置缺少 base_url 或 requested_model");
+          lastCount = upsertAdminPreset(it).count;
+        }
+        renderAdmin();
+        msg.textContent = `已导入 ${items.length} 条配置到本机 Cookie（当前共 ${lastCount} 条）`;
+      };
+      $("#admin-preset-import-run").onclick = () => {
+        const raw = $("#admin-preset-json").value.trim();
+        if (!raw) return (msg.textContent = "请先粘贴配置 JSON");
+        const parsed = JSON.parse(raw);
+        const item = sanitizeAdminPreset(Array.isArray(parsed) ? parsed[0] : parsed);
+        if (!item.base_url || !item.requested_model)
+          throw Error("配置缺少 base_url 或 requested_model");
+        openSelfTest(item.station_id, { officialMode: false, preset: item });
+        msg.textContent = item.api_key
+          ? "已载入配置（含 API Key，可手动修改；顶部可自由切换中转站/官方模式）"
+          : "已载入配置，填入 API Key 即可重跑";
+      };
+      for (const btn of article.querySelectorAll("[data-preset-run]")) {
+        btn.onclick = () => {
+          const p = loadAdminPresets().find((x) => x.id === btn.dataset.presetRun);
+          if (!p) return;
+          openSelfTest(p.station_id, { officialMode: false, preset: p });
+          msg.textContent = p.api_key
+            ? `已载入配置「${p.name}」（已回填 API Key，顶部可自由切换中转站/官方模式）`
+            : `已复制配置「${p.name}」到测试表单，填入 API Key 即可重跑`;
+        };
+      }
+      for (const btn of article.querySelectorAll("[data-preset-copy]")) {
+        btn.onclick = async () => {
+          const p = loadAdminPresets().find((x) => x.id === btn.dataset.presetCopy);
+          if (!p) return;
+          const { api_key, ...sanitized } = p;
+          await copyText(JSON.stringify(sanitized, null, 2));
+          msg.textContent = `已复制配置「${p.name}」的通用脱敏 JSON（不含 API Key）`;
+        };
+      }
+      for (const btn of article.querySelectorAll("[data-preset-del]")) {
+        btn.onclick = () => {
+          const rest = loadAdminPresets().filter((x) => x.id !== btn.dataset.presetDel);
+          saveAdminPresets(rest);
+          renderAdmin();
+          msg.textContent = "已从本机 Cookie 删除该配置";
+        };
+      }
+    }
   };
-  for (const btn of article.querySelectorAll("[data-merkle-verify]")) {
-    btn.onclick = async () => {
-      const proofRes = await call("admin/merkle-proof", {
-        id: btn.dataset.merkleVerify,
-        slot_index: 0,
-      });
-      msg.textContent = proofRes.verified
-        ? `✓ Merkle Proof 校验通过！结果根 #${proofRes.result_merkle_root.slice(0, 14)}（共 ${proofRes.total_leaves} 叶，路径深度 ${proofRes.proof.length}）`
-        : "⚠ Merkle Proof 校验失败";
-    };
-  }
-  for (const btn of article.querySelectorAll("[data-st-act]")) {
-    btn.onclick = async () => {
-      const id = btn.dataset.stId;
-      const action = btn.dataset.stAct;
-      const sel = article.querySelector(`[data-st-bind="${CSS.escape(id)}"]`);
-      const station_id = sel && sel.value ? Number(sel.value) : undefined;
-      await call("admin/selftests/review", { id, action, station_id });
-      await load();
-      await admin();
-      msg.textContent =
-        action === "approve_promote"
-          ? "已审核通过并直接并入主排行榜"
-          : action === "approve_official"
-            ? "已审核通过并发布为官方基准对照数据"
-            : action === "approve"
-              ? "已审核通过并公开至自测墙"
-              : "已拒绝并归档";
-    };
-  }
-  for (const btn of article.querySelectorAll("[data-review]"))
-    btn.onclick = async () => {
-      const id = +btn.dataset.review;
-      await call("review", {
-        id: Math.abs(id),
-        status: id > 0 ? "approved" : "rejected",
-      });
-      await load();
-      await admin();
-    };
+
+  renderAdmin();
 }
 
 await load();
