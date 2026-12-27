@@ -146,8 +146,8 @@ function writeCookie(name, value, maxAgeSec = 31536000) {
 }
 
 function sanitizeAdminPreset(raw) {
-  // Saved strictly in local browser Cookie (SameSite=Strict); never sent to RelayBench backend APIs.
-  const officialMode = Boolean(raw?.officialMode);
+  // Mode-agnostic test preset saved strictly in local browser Cookie (SameSite=Strict);
+  // does NOT distinguish official vs relay self-test, and is never sent to RelayBench backend APIs.
   const protocol = ["chat", "responses", "anthropic"].includes(raw?.protocol)
     ? raw.protocol
     : "chat";
@@ -158,15 +158,14 @@ function sanitizeAdminPreset(raw) {
   const reqModel = String(raw?.requested_model || "").trim().slice(0, 120);
   const apiKey = String(raw?.api_key || "").trim().slice(0, 256);
   const defaultLabel =
-    [stationName || (officialMode ? "官方基准" : "中转站"), reqModel]
+    [stationName || "自测配置", reqModel]
       .filter(Boolean)
       .join(" · ") || "未命名配置";
   return {
     id: String(raw?.id || Math.random().toString(36).slice(2, 10)).slice(0, 16),
     name: String(raw?.name || defaultLabel).trim().slice(0, 48),
-    officialMode,
     station_id:
-      officialMode || raw?.station_id == null || raw?.station_id === ""
+      raw?.station_id == null || raw?.station_id === ""
         ? null
         : Number(raw.station_id),
     station_name: stationName,
@@ -181,7 +180,6 @@ function sanitizeAdminPreset(raw) {
     timeout,
     stream: raw?.stream !== false,
     efforts: normalizeEfforts(raw?.efforts),
-    publish_official: officialMode ? raw?.publish_official !== false : false,
     saved_at: Number(raw?.saved_at) || Math.floor(Date.now() / 1000),
   };
 }
@@ -3263,7 +3261,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
   const defaultEdition = edition.value || "Standard 01";
   const isAdminUser = Boolean(currentUser.is_admin);
   const initPreset = isAdminUser && opts.preset ? sanitizeAdminPreset(opts.preset) : null;
-  let officialMode = isAdminUser && Boolean(initPreset ? initPreset.officialMode : opts.officialMode);
+  let officialMode = isAdminUser && Boolean(opts.officialMode);
   const savedPresets = isAdminUser ? loadAdminPresets() : [];
   const initStationId = initPreset ? initPreset.station_id : presetStationId;
   const initStationName = initPreset
@@ -3274,7 +3272,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
   const initBaseUrl = initPreset ? initPreset.base_url : "";
   const initProtocol = initPreset ? initPreset.protocol : "chat";
   const initReqModel = initPreset?.requested_model || defaultModel;
-  const initTargetModel = initPreset?.target_model || defaultModel;
+  const initTargetModel = initPreset?.target_model || initReqModel;
   const initApiKey = initPreset?.api_key || "";
   const initEdition = initPreset?.edition || defaultEdition;
   const initCount = initPreset?.count || 10;
@@ -3282,7 +3280,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
   const initTimeout = initPreset?.timeout || 45;
   const initStream = initPreset ? initPreset.stream : true;
   const initEfforts = initPreset ? normalizeEfforts(initPreset.efforts) : [];
-  const initPublishOfficial = initPreset ? initPreset.publish_official : true;
+  const initPublishOfficial = true;
   const quotaExhausted = !isAdminUser && currentUser.daily_remaining <= 0;
 
   show(`
@@ -3300,12 +3298,12 @@ function openSelfTest(presetStationId = null, opts = {}) {
               <button type="button" data-st-mode="official" class="${officialMode ? "active" : ""}">官方基准实测</button>
             </div>
             <span class="push"></span>
-            <select id="st-preset-select" style="max-width:230px;padding:5px 8px;font-size:12px" title="从本机 Cookie 已保存配置中一键填充">
+            <select id="st-preset-select" style="max-width:230px;padding:5px 8px;font-size:12px" title="从本机 Cookie 已保存配置中一键填充（通用，不区分官方与中转站）">
               <option value="">从本机配置复制填充（${savedPresets.length}）…</option>
               ${savedPresets
                 .map(
                   (p) =>
-                    `<option value="${esc(p.id)}" ${initPreset?.id === p.id ? "selected" : ""}>${p.officialMode ? "[官方] " : "[中转] "}${esc(p.name)}</option>`,
+                    `<option value="${esc(p.id)}" ${initPreset?.id === p.id ? "selected" : ""}>${esc(p.name)}</option>`,
                 )
                 .join("")}
             </select>
@@ -3698,23 +3696,20 @@ function openSelfTest(presetStationId = null, opts = {}) {
 
   const readCurrentFormPreset = ({ includeKey = true } = {}) => {
     const fd = new FormData(f);
-    const stationPick = officialMode ? "" : String(fd.get("station_pick") || "");
+    const stationPick = String(fd.get("station_pick") || "");
     const stationName = String(fd.get("station_name") || "").trim();
     const reqModel = String(fd.get("requested_model") || "").trim();
     const efforts = getSelectedEfforts();
     return sanitizeAdminPreset({
-      name: [stationName || (officialMode ? "官方基准" : "中转站"), reqModel]
+      name: [stationName || "自测配置", reqModel]
         .filter(Boolean)
         .join(" · "),
-      officialMode,
       station_id: stationPick ? Number(stationPick) : null,
       station_name: stationName,
       base_url: String(fd.get("base_url") || "").trim(),
       protocol: String(fd.get("protocol") || "chat"),
       requested_model: reqModel,
-      target_model: officialMode
-        ? String(fd.get("target_model") || "").trim() || reqModel
-        : reqModel,
+      target_model: String(fd.get("target_model") || "").trim() || reqModel,
       api_key: includeKey ? String(fd.get("api_key") || "").trim() : "",
       edition: String(fd.get("edition") || defaultEdition).trim(),
       count: Number(fd.get("count") || 10),
@@ -3722,7 +3717,6 @@ function openSelfTest(presetStationId = null, opts = {}) {
       timeout: Number(fd.get("timeout") || 45),
       stream: Boolean(f.elements.stream?.checked),
       efforts,
-      publish_official: officialMode && Boolean(f.elements.publish_official?.checked),
     });
   };
 
@@ -3730,8 +3724,12 @@ function openSelfTest(presetStationId = null, opts = {}) {
     $("#st-target-mode").onclick = (e) => {
       const btn = e.target.closest("[data-st-mode]");
       if (!btn) return;
-      openSelfTest(presetStationId, {
-        officialMode: btn.dataset.stMode === "official",
+      const nextOfficial = btn.dataset.stMode === "official";
+      if (nextOfficial === officialMode) return;
+      const curSnap = readCurrentFormPreset({ includeKey: true });
+      openSelfTest(curSnap.station_id ?? presetStationId, {
+        officialMode: nextOfficial,
+        preset: curSnap.base_url || curSnap.requested_model ? curSnap : null,
       });
     };
     $("#st-preset-select").onchange = (e) => {
@@ -3739,7 +3737,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
       if (!pid) return;
       const chosen = loadAdminPresets().find((p) => p.id === pid);
       if (chosen) {
-        openSelfTest(chosen.station_id, { officialMode: chosen.officialMode, preset: chosen });
+        openSelfTest(chosen.station_id, { officialMode, preset: chosen });
         msg.textContent = chosen.api_key
           ? `已从本机配置「${chosen.name}」填充（含本机保存的 API Key，可手动修改）`
           : `已从本机配置「${chosen.name}」填充，填入 API Key 即可重跑`;
@@ -3759,7 +3757,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
         listNow
           .map(
             (p) =>
-              `<option value="${esc(p.id)}" ${p.id === res.preset.id ? "selected" : ""}>${p.officialMode ? "[官方] " : "[中转] "}${esc(p.name)}</option>`,
+              `<option value="${esc(p.id)}" ${p.id === res.preset.id ? "selected" : ""}>${esc(p.name)}</option>`,
           )
           .join("");
       msg.textContent = `已保存配置「${res.preset.name}」到本机 Cookie（${res.preset.api_key ? "含 API Key，仅存本机" : "未填 Key"}，共 ${res.count} 条）`;
@@ -3768,7 +3766,7 @@ function openSelfTest(presetStationId = null, opts = {}) {
       const snap = readCurrentFormPreset({ includeKey: false });
       delete snap.api_key;
       await copyText(JSON.stringify(snap, null, 2));
-      msg.textContent = "已复制当前脱敏配置 JSON（不含 API Key）到剪贴板";
+      msg.textContent = "已复制当前通用脱敏配置 JSON（不含 API Key）到剪贴板";
     };
   }
 
@@ -4710,7 +4708,6 @@ async function admin() {
             .map(
               (p) => `<div class="pop-item">
                 <div class="bar">
-                  <span class="pill-sm ${p.officialMode ? "warn" : "info"}">${p.officialMode ? "官方基准" : "中转站"}</span>
                   <b>${esc(p.name)}</b>
                   <span class="mono" style="color:var(--text-3)">${esc(p.requested_model)}</span>
                   ${p.api_key ? `<span class="pill-sm ok">Key ${esc(maskKeyPreview(p.api_key))}</span>` : `<span class="pill-sm warn">未存 Key</span>`}
@@ -4720,7 +4717,7 @@ async function admin() {
                   <button type="button" class="chip-btn" style="color:var(--red)" data-preset-del="${esc(p.id)}">删除</button>
                 </div>
                 <div class="sub" style="margin-top:4px">
-                  <span class="mono">${esc(p.base_url)}</span> · ${esc(p.protocol)} · ${p.count} 题 · ${p.efforts?.length ? `档位 ${esc(p.efforts.join("/"))}` : "默认无分级"} · max_tokens ${p.max_tokens} · 超时 ${p.timeout}s · 批次 ${esc(p.edition)}${p.officialMode && p.target_model && p.target_model !== p.requested_model ? ` · 对标 ${esc(p.target_model)}` : ""}
+                  <span class="mono">${esc(p.base_url)}</span> · ${esc(p.protocol)} · ${p.count} 题 · ${p.efforts?.length ? `档位 ${esc(p.efforts.join("/"))}` : "默认无分级"} · max_tokens ${p.max_tokens} · 超时 ${p.timeout}s · 批次 ${esc(p.edition)}${p.target_model && p.target_model !== p.requested_model ? ` · 对标 ${esc(p.target_model)}` : ""}
                 </div>
               </div>`,
             )
@@ -4909,18 +4906,18 @@ async function admin() {
     const parsed = JSON.parse(raw);
     const item = sanitizeAdminPreset(Array.isArray(parsed) ? parsed[0] : parsed);
     if (!item.base_url || !item.requested_model) throw Error("配置缺少 base_url 或 requested_model");
-    openSelfTest(item.station_id, { officialMode: item.officialMode, preset: item });
+    openSelfTest(item.station_id, { officialMode: false, preset: item });
     msg.textContent = item.api_key
-      ? "已载入配置（含 API Key，可手动修改）"
+      ? "已载入配置（含 API Key，可手动修改；顶部可自由切换中转站/官方模式）"
       : "已载入配置，填入 API Key 即可重跑";
   };
   for (const btn of article.querySelectorAll("[data-preset-run]")) {
     btn.onclick = () => {
       const p = loadAdminPresets().find((x) => x.id === btn.dataset.presetRun);
       if (!p) return;
-      openSelfTest(p.station_id, { officialMode: p.officialMode, preset: p });
+      openSelfTest(p.station_id, { officialMode: false, preset: p });
       msg.textContent = p.api_key
-        ? `已载入配置「${p.name}」（已回填本机 Cookie 保存的 API Key，可手动修改）`
+        ? `已载入配置「${p.name}」（已回填 API Key，顶部可自由切换中转站/官方模式）`
         : `已复制配置「${p.name}」到测试表单，填入 API Key 即可重跑`;
     };
   }
@@ -4930,7 +4927,7 @@ async function admin() {
       if (!p) return;
       const { api_key, ...sanitized } = p;
       await copyText(JSON.stringify(sanitized, null, 2));
-      msg.textContent = `已复制配置「${p.name}」的脱敏 JSON（不含 API Key）`;
+      msg.textContent = `已复制配置「${p.name}」的通用脱敏 JSON（不含 API Key）`;
     };
   }
   for (const btn of article.querySelectorAll("[data-preset-del]")) {
